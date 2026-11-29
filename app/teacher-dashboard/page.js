@@ -161,7 +161,37 @@ export default function TeacherDashboardPage() {
   const [classStudents, setClassStudents] = useState([]);
   const [attendanceRecords, setAttendanceRecords] = useState({});
   const [marksRecords, setMarksRecords] = useState({});
-
+  const [liveScheduleAlert, setLiveScheduleAlert] = useState(null);
+  const [selectedMockExamType, setSelectedMockExamType] = useState('PRE_MOCK'); // 'PRE_MOCK' | 'MOCK'
+  const [mockMarksRecords, setMockMarksRecords] = useState({});
+  const [isLoadingMockMarks, setIsLoadingMockMarks] = useState(false);
+  const [mockSuccessBanner, setMockSuccessBanner] = useState(null);
+  useEffect(() => {
+    if (!mockSuccessBanner) return;
+    const timer = setTimeout(() => setMockSuccessBanner(null), 4000);
+    return () => clearTimeout(timer);
+  }, [mockSuccessBanner]);
+useEffect(() => {
+    if (!successBanner) return;
+    const timer = setTimeout(() => setSuccessBanner(null), 4000);
+    return () => clearTimeout(timer);
+  }, [successBanner]);
+  const [schoolCoeffRows, setSchoolCoeffRows] = useState([]);
+  const [allSchoolTeachers, setAllSchoolTeachers] = useState([]);
+  useEffect(() => {
+    const activeSchoolId = (typeof window !== 'undefined' && localStorage.getItem('active_school_id')) || teacherProfile?.school_id;
+    if (!activeSchoolId) return;
+    let cancelled = false;
+    Promise.all([
+      supabase.from('class_coefficients').select('section, classLevel, trades_series, subject_coefficients').eq('school_id', activeSchoolId),
+      supabase.from('teachers').select('schedules, subjects').eq('school_id', activeSchoolId)
+    ]).then(([coeffRes, teachRes]) => {
+      if (cancelled) return;
+      if (!coeffRes.error && Array.isArray(coeffRes.data)) setSchoolCoeffRows(coeffRes.data);
+      if (!teachRes.error && Array.isArray(teachRes.data)) setAllSchoolTeachers(teachRes.data);
+    });
+    return () => { cancelled = true; };
+  }, [teacherProfile?.school_id]);
   const [currentQuote, setCurrentQuote] = useState({
     quote: "Education is the most powerful weapon which you can use to change the world.",
     author: "Nelson Mandela"
@@ -399,6 +429,243 @@ const [isRefreshing, setIsRefreshing] = useState(false);
     return Array.from(sectionsSet);
   }, [teacherProfile, selectedSubjectForAction]);
 
+const isExamClassName = useCallback((rawClass) => {
+    const c = String(rawClass || '').trim().toLowerCase();
+    if (!c) return false;
+
+    // Exclude General Education Lower Sixth (L6A / L6S)
+    if (/(lower\s*sixth|l6)/.test(c) && !/(com|ind)/.test(c)) return false;
+
+    // Exact 12 allowed examination classes:
+    // General: F5A, F5B, U6A, U6S
+    // Industrial: Y4Ind, Y5Ind, L6Ind, U6Ind
+    // Commercial: F4Com, F5Com, L6Com, U6Com
+    return (
+      /(form\s*5\s*a|f5a|form\s*5\s*b|f5b|upper\s*sixth\s*arts|u6a|upper\s*sixth\s*science|u6s)/.test(c) ||
+      /(fourth\s*year\s*industrial|y4ind|fifth\s*year\s*industrial|y5ind|lower\s*sixth\s*industrial|l6ind|upper\s*sixth\s*industrial|u6ind)/.test(c) ||
+      /(form\s*four\s*commercial|f4com|form\s*five\s*commercial|f5com|lower\s*sixth\s*commercial|l6com|upper\s*sixth\s*commercial|u6com)/.test(c)
+    );
+  }, []);
+
+  const assignedExamClasses = useMemo(() => {
+    if (!teacherProfile?.schedules) return [];
+    const matches = new Set();
+    Object.values(teacherProfile.schedules).forEach((slots) => {
+      (Array.isArray(slots) ? slots : []).forEach((slot) => {
+        const cls = slot?.className || slot?.classLevel;
+        if (cls && isExamClassName(cls)) matches.add(cls.trim());
+      });
+    });
+    return Array.from(matches);
+  }, [teacherProfile?.schedules, isExamClassName]);
+
+  const examClassesForSelectedSubject = useMemo(() => {
+    const matches = new Set(
+      (assignedClassesForSubject || []).filter((cls) => isExamClassName(cls))
+    );
+    const targetSub = (selectedSubjectForAction || '').trim().toLowerCase();
+
+    // Include sibling examination classes if the same subject is configured in school class_coefficients
+    (schoolCoeffRows || []).forEach((row) => {
+      let subs = row.subject_coefficients;
+      if (typeof subs === 'string') {
+        try { subs = JSON.parse(subs); } catch (_) { subs = []; }
+      }
+      if (!Array.isArray(subs)) return;
+      const offered = subs.some(
+        (s) => String(s?.name || s?.subject_name || '').trim().toLowerCase() === targetSub
+      );
+      if (offered && row.classLevel && isExamClassName(row.classLevel)) {
+        matches.add(row.classLevel.trim());
+      }
+    });
+
+    const list = Array.from(matches);
+    const u6General = list.filter((c) => /(upper\s*sixth\s*(arts|science)|u6[as])/i.test(c));
+    if (u6General.length > 1) {
+      return [`Both (${u6General.join(' + ')})`, ...list];
+    }
+    return list;
+  }, [assignedClassesForSubject, selectedSubjectForAction, schoolCoeffRows, isExamClassName]);
+
+ useEffect(() => {
+    if (activeTab === 'mock_grades' && examClassesForSelectedSubject.length > 0) {
+      if (!examClassesForSelectedSubject.includes(selectedClassForAction)) {
+        setSelectedClassForAction(examClassesForSelectedSubject[0]);
+      }
+    }
+  }, [activeTab, examClassesForSelectedSubject, selectedClassForAction]);
+
+  const getCameroonLetterGrade = (score100) => {
+    const n = parseFloat(score100);
+    if (isNaN(n)) return '-';
+    if (n >= 80) return 'A';
+    if (n >= 70) return 'B';
+    if (n >= 60) return 'C';
+    if (n >= 50) return 'D';
+    if (n >= 40) return 'E';
+    return 'U';
+  };
+
+  const resolveSectionForClass = (cls) => {
+    const c = String(cls || '').toLowerCase();
+    if (c.includes('com') || c.includes('stt') || c.includes('account')) return 'Commercial';
+    if (c.includes('ind') || c.includes('tech') || c.includes('y4') || c.includes('y5')) return 'Industrial';
+    return 'General';
+  };
+const resolveTargetClasses = (sel) =>
+  sel?.startsWith('Both (') ? sel.slice(6, -1).split(' + ').map((s) => s.trim()) : [String(sel || '').trim()];
+  useEffect(() => {
+    let cancelled = false;
+    const fetchMockMarks = async () => {
+      if (activeTab !== 'mock_grades') return;
+      const activeSchoolId = localStorage.getItem('active_school_id') || teacherProfile?.school_id;
+      if (!activeSchoolId || !selectedClassForAction || !selectedSubjectForAction || !classStudents.length) {
+        setMockMarksRecords({});
+        return;
+      }
+
+      setIsLoadingMockMarks(true);
+      try {
+        const studentIds = classStudents.map((s) => s.id);
+        const { data, error } = await supabase
+          .from('mockmarks')
+          .select('*')
+          .eq('school_id', activeSchoolId)
+          .eq('academic_year', getCurrentAcademicYear())
+          .eq('exam_type', selectedMockExamType)
+          .in('classLevel', resolveTargetClasses(selectedClassForAction))
+          .in('student_id', studentIds);
+
+        if (error) {
+          console.warn('Notice loading mockmarks:', error.message);
+          return;
+        }
+        if (cancelled) return;
+
+        const map = {};
+        (data || []).forEach((row) => {
+          if (row.subject_name?.trim().toLowerCase() === selectedSubjectForAction.trim().toLowerCase()) {
+            map[row.student_id] = row.mark_100 !== null && row.mark_100 !== undefined ? String(row.mark_100) : '';
+          }
+        });
+        setMockMarksRecords(map);
+      } finally {
+        if (!cancelled) setIsLoadingMockMarks(false);
+      }
+    };
+
+    fetchMockMarks();
+    return () => { cancelled = true; };
+  }, [activeTab, selectedClassForAction, selectedSubjectForAction, selectedMockExamType, classStudents, teacherProfile?.school_id]);
+
+  const handleMockMarkChange = (studentId, rawValue) => {
+    if (rawValue === '') {
+      setMockMarksRecords((prev) => ({ ...prev, [studentId]: '' }));
+      return;
+    }
+    const num = parseFloat(rawValue);
+    const clamped = isNaN(num) ? '' : Math.max(0, Math.min(100, num));
+    setMockMarksRecords((prev) => ({ ...prev, [studentId]: clamped }));
+  };
+
+  const submitMockMarks = async () => {
+    if (!isMarkEntryAuthorized) {
+      toast.error('🔒 Marks entry is currently FROZEN by Admin.');
+      return;
+    }
+    const activeSchoolId = localStorage.getItem('active_school_id') || teacherProfile?.school_id;
+    const { data: authData } = await supabase.auth.getUser();
+    const teacherUuid = authData?.user?.id || null;
+
+    if (!activeSchoolId || !selectedClassForAction || !selectedSubjectForAction) {
+      toast.error('Please select an examination class and subject first.');
+      return;
+    }
+
+    const uniqueStudents = Array.from(
+      new Map((visibleStudents || []).map((s) => [s.id, s])).values()
+    );
+
+    const entries = uniqueStudents
+      .filter((s) => mockMarksRecords[s.id] !== '' && mockMarksRecords[s.id] !== undefined && !isNaN(parseFloat(mockMarksRecords[s.id])))
+      .map((student) => {
+        const score = parseFloat(mockMarksRecords[student.id]);
+        return {
+          school_id: activeSchoolId,
+          academic_year: getCurrentAcademicYear(),
+          exam_type: selectedMockExamType,
+          section: student.section || resolveSectionForClass(selectedClassForAction),
+          classLevel: (student.classLevel || resolveTargetClasses(selectedClassForAction)[0]).trim(),
+          student_id: student.id,
+          matricule: student.unique_code || student.matricule || '',
+          subject_name: selectedSubjectForAction.trim(),
+          trades_series: student.trades_series || student.trade_series || student.series || (selectedTrade !== 'ALL' ? selectedTrade : 'N/A'),
+          mark_100: score,
+          letter_grade: null,
+          updated_by: teacherUuid,
+          updated_at: new Date().toISOString(),
+        };
+      });
+
+    if (entries.length === 0) {
+      toast.error('Enter at least one mark (/100) before submitting.');
+      return;
+    }
+
+    const { data: existingRows, error: fetchErr } = await supabase
+      .from('mockmarks')
+      .select('id, student_id')
+      .eq('school_id', activeSchoolId)
+      .eq('academic_year', getCurrentAcademicYear())
+      .eq('exam_type', selectedMockExamType)
+      .eq('subject_name', selectedSubjectForAction.trim())
+      .in('student_id', entries.map((e) => e.student_id));
+
+    if (fetchErr) {
+      console.error('Mockmarks lookup error:', JSON.stringify(fetchErr));
+      toast.error(`Lookup failed: ${fetchErr.message || fetchErr.details || 'Check RLS policies on mockmarks'}`);
+      return;
+    }
+
+    const existingMap = new Map((existingRows || []).map((r) => [r.student_id, r.id]));
+    const toInsert = [];
+
+    for (const row of entries) {
+      const existingId = existingMap.get(row.student_id);
+      if (existingId) {
+        const { error: updErr } = await supabase
+          .from('mockmarks')
+          .update({
+            mark_100: row.mark_100,
+            letter_grade: row.letter_grade,
+            updated_by: row.updated_by,
+            updated_at: row.updated_at,
+          })
+          .eq('id', existingId);
+        if (updErr) {
+          console.error('Mockmarks update error:', JSON.stringify(updErr));
+          toast.error(`Update failed: ${updErr.message || updErr.details || 'Permission denied'}`);
+          return;
+        }
+      } else {
+        toInsert.push(row);
+      }
+    }
+
+    if (toInsert.length > 0) {
+      const { error: insErr } = await supabase.from('mockmarks').insert(toInsert);
+      if (insErr) {
+        console.error('Mockmarks insert error:', JSON.stringify(insErr));
+        toast.error(`Save failed: ${insErr.message || insErr.details || 'Check RLS policies on mockmarks'}`);
+        return;
+      }
+    }
+
+    const msg = `${selectedMockExamType} marks (/100) saved for ${selectedClassForAction} — ${selectedSubjectForAction}. These scores are now live on the Admin Mock/Pre-Mock sheet.`;
+    setMockSuccessBanner(msg);
+    toast.success(`${selectedMockExamType} marks uploaded!`);
+  };
   useEffect(() => {
     setIsMounted(true);
   }, []);
@@ -1153,7 +1420,7 @@ showSystemAlertNotification('ClassLogs (CLs) Update', changeMsg, '/icon-192x192.
   useEffect(() => {
     let isCancelled = false;
 
-    const fetchDashboardData = async () => {
+    const fetchDashboardData = async () => {1
       const activeSchoolId = localStorage.getItem('active_school_id') || teacherProfile?.school_id;
 
       if (!activeSchoolId || !selectedClassForAction || !selectedSubjectForAction || !selectedTerm) {
@@ -1175,7 +1442,7 @@ showSystemAlertNotification('ClassLogs (CLs) Update', changeMsg, '/icon-192x192.
             .from('students')
             .select('*')
             .eq('school_id', activeSchoolId)
-            .eq('classLevel', cleanClass);
+            .in('classLevel', resolveTargetClasses(cleanClass));
 
           if (isSixthFormOrTech && selectedTrade && selectedTrade !== 'ALL' && selectedTrade !== 'N/A') {
             studentQuery = studentQuery.eq('trades_series', selectedTrade);
@@ -1188,7 +1455,7 @@ showSystemAlertNotification('ClassLogs (CLs) Update', changeMsg, '/icon-192x192.
           try {
             if (db?.students) {
               fetchedStudents = await db.students
-                .where({ school_id: activeSchoolId, classLevel: cleanClass })
+                .where({ school_id: activeSchoolId, classLevel: { $in: resolveTargetClasses(cleanClass) } })
                 .toArray();
             }
           } catch (dexieErr) {
@@ -1367,37 +1634,52 @@ const visibleStudents = useMemo(() => {
       new Map((visibleStudents || []).map((s) => [s.id, s])).values()
     );
 
-    const recordsToInsert = uniqueStudents.map((student) => {
-      const studentEntry = marksRecords[student.id] || {};
-      
-      const s1 = studentEntry.seq1_mark !== '' && studentEntry.seq1_mark !== undefined ? parseFloat(studentEntry.seq1_mark) : null;
-      const s2 = studentEntry.seq2_mark !== '' && studentEntry.seq2_mark !== undefined ? parseFloat(studentEntry.seq2_mark) : null;
-      const s3 = studentEntry.seq3_mark !== '' && studentEntry.seq3_mark !== undefined ? parseFloat(studentEntry.seq3_mark) : null;
-      const s4 = studentEntry.seq4_mark !== '' && studentEntry.seq4_mark !== undefined ? parseFloat(studentEntry.seq4_mark) : null;
-      const s5 = studentEntry.seq5_mark !== '' && studentEntry.seq5_mark !== undefined ? parseFloat(studentEntry.seq5_mark) : null;
-      const s6 = studentEntry.seq6_mark !== '' && studentEntry.seq6_mark !== undefined ? parseFloat(studentEntry.seq6_mark) : null;
+  const parseMarkInput = (val) => {
+      if (val === '' || val === null || val === undefined || String(val).trim() === '-') {
+        return null;
+      }
+      const parsed = parseFloat(val);
+      return isNaN(parsed) ? null : parsed;
+    };
 
-      const record = {
-        school_id: activeSchoolId,
-        teacher_id: teacherId,
-        student_id: student.id,
-        unique_code: student.unique_code || student.matricule || null,
-        classLevel: selectedClassForAction,
-        section: student.section || null,
-        subject_name: resolvedSubjectName,
-        term: selectedTerm,
-        academic_year: getCurrentAcademicYear(),
-      };
+    const recordsToInsert = uniqueStudents
+      .map((student) => {
+        const studentEntry = marksRecords[student.id] || {};
 
-      if (s1 !== null) record.seq1_mark = s1;
-      if (s2 !== null) record.seq2_mark = s2;
-      if (s3 !== null) record.seq3_mark = s3;
-      if (s4 !== null) record.seq4_mark = s4;
-      if (s5 !== null) record.seq5_mark = s5;
-      if (s6 !== null) record.seq6_mark = s6;
+        const s1 = parseMarkInput(studentEntry.seq1_mark);
+        const s2 = parseMarkInput(studentEntry.seq2_mark);
+        const s3 = parseMarkInput(studentEntry.seq3_mark);
+        const s4 = parseMarkInput(studentEntry.seq4_mark);
+        const s5 = parseMarkInput(studentEntry.seq5_mark);
+        const s6 = parseMarkInput(studentEntry.seq6_mark);
 
-      return record;
-    });
+        return {
+          school_id: activeSchoolId,
+          teacher_id: teacherId,
+          student_id: student.id,
+          unique_code: student.unique_code || student.matricule || null,
+          classLevel: selectedClassForAction,
+          section: student.section || null,
+          subject_name: resolvedSubjectName,
+          term: selectedTerm,
+          academic_year: getCurrentAcademicYear(),
+          seq1_mark: s1,
+          seq2_mark: s2,
+          seq3_mark: s3,
+          seq4_mark: s4,
+          seq5_mark: s5,
+          seq6_mark: s6,
+        };
+      })
+      .filter((rec) =>
+        [rec.seq1_mark, rec.seq2_mark, rec.seq3_mark, rec.seq4_mark, rec.seq5_mark, rec.seq6_mark]
+          .some((mark) => mark !== null)
+      );
+
+    if (recordsToInsert.length === 0) {
+      toast.error('Please enter at least one mark before submitting.');
+      return;
+    }
 
     const response = await supabase
       .from('marks')
@@ -1488,7 +1770,7 @@ const visibleStudents = useMemo(() => {
         <span className="text-[10px] font-mono font-semibold text-slate-400 tracking-wider uppercase shrink-0">
           ClassLogs Daily Inspiration
         </span>
-      </div>
+     </div>
 
       {/* Navigation Tab Bar */}
       <nav className="bg-white border-b border-slate-200 px-4 sm:px-8 flex space-x-2 sm:space-x-6 overflow-x-auto shadow-2xs">
@@ -1496,6 +1778,9 @@ const visibleStudents = useMemo(() => {
           { id: 'overview', label: 'My Overview & Timetable' },
           { id: 'attendance', label: 'Mark Attendance' },
           { id: 'grades', label: 'Fill Student Marks' },
+          ...(assignedExamClasses.length > 0
+            ? [{ id: 'mock_grades', label: 'Fill Pre-Mock / Mock Marks' }]
+            : []),
           { id: 'progression', label: 'Lesson Logs & Progression' },
           { id: 'notes_tests', label: 'Lesson Notes & Test Bank' },
         ].map((tab) => (
@@ -2883,20 +3168,32 @@ const visibleStudents = useMemo(() => {
                 })()}
 
                 {successBanner && (
-                  <div className="mb-4 p-4 bg-[#064e3b] border-2 border-[#10b981] rounded-xl shadow-2xl text-emerald-100 flex items-start space-x-3">
-                    <div className="text-2xl">✅</div>
-                    <div className="flex-1">
-                      <h4 className="font-bold text-base text-white mb-1">Submission Successful</h4>
-                      <p className="text-sm leading-relaxed text-emerald-200">{successBanner}</p>
-                    </div>
-                    <button 
-                      onClick={() => setSuccessBanner(null)} 
-                      className="text-emerald-300 hover:text-white font-bold text-lg px-2"
-                    >
-                      &times;
-                    </button>
-                  </div>
-                )}
+  <div
+    onClick={() => setSuccessBanner(null)}
+    className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+  >
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="w-full max-w-md bg-[#064e3b] border-2 border-[#10b981] rounded-2xl p-5 shadow-2xl text-emerald-100 flex items-start gap-3"
+    >
+      <div className="text-3xl">&#9989;</div>
+      <div className="flex-1">
+        <h4 className="font-extrabold text-base text-white mb-1">
+          Submission Successful
+        </h4>
+        <p className="text-sm leading-relaxed text-emerald-200">{successBanner}</p>
+        <p className="text-[11px] text-emerald-300/80 mt-2">Auto-closing in 4 seconds...</p>
+      </div>
+      <button
+        type="button"
+        onClick={() => setSuccessBanner(null)}
+        className="text-emerald-300 hover:text-white font-bold text-xl px-1"
+      >
+        &times;
+      </button>
+    </div>
+  </div>
+)}
 
                 <div className="mt-6 pt-4 border-t border-gray-800 flex justify-end">
                   <button
@@ -2912,7 +3209,246 @@ const visibleStudents = useMemo(() => {
             )}
           </div>
         )}
+{/* PRE-MOCK & MOCK MARKS TAB (/100) */}
+        {activeTab === 'mock_grades' && (
+          <div className="bg-[#111827] rounded-xl border border-gray-800 p-4 sm:p-6 w-full max-w-full overflow-hidden shadow-lg space-y-6">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-gray-800/80">
+              <div>
+                <div className="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/20 text-amber-300 text-[11px] font-semibold uppercase tracking-widest mb-2">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span>
+                  GCE / CAP / Probatoire / Baccalauréat Mock Portal (/100)
+                </div>
+                <h2 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight">
+                  Fill Pre-Mock & Mock Marks (Scored on 100)
+                </h2>
+              </div>
 
+              <div className="inline-flex flex-wrap items-center gap-2.5 bg-gradient-to-r from-[#1a2234] to-[#1f2937] px-4 py-2.5 rounded-xl border border-amber-500/30">
+                <span className="text-xs sm:text-sm font-bold text-amber-300">{selectedMockExamType}</span>
+                <span className="text-amber-500/40">|</span>
+                <span className="text-xs sm:text-sm font-bold text-emerald-300">{selectedSubjectForAction || 'No Subject'}</span>
+                <span className="text-amber-500/40">|</span>
+                <span className="text-xs sm:text-sm font-medium text-gray-200">{selectedClassForAction || 'No Exam Class'}</span>
+              </div>
+            </div>
+
+            {/* Instructions: Total Marks over 100 + Co-Teacher Single-Entry Notice */}
+            <div className="rounded-xl bg-amber-950/60 border border-amber-500/40 border-l-4 border-l-amber-400 p-4 text-xs sm:text-sm text-amber-100 space-y-1.5">
+              <p className="font-extrabold text-amber-300 uppercase tracking-wide text-[11px]">
+                📢 Important Instructions — Total Marks Over 100 & Co-Teacher Notice
+              </p>
+              <ul className="list-disc pl-5 space-y-1 text-amber-100/95">
+                <li>
+                  <strong>Enter Total Marks Over 100:</strong> Fill each candidate&apos;s total score out of <strong>100</strong> (e.g. <code>68</code>, <code>74.5</code>). Saved marks go directly into the school&apos;s Mock/Pre-Mock database and appear immediately on the Administrator&apos;s sheet.
+                </li>
+                <li>
+                  <strong>Co-Teacher Duplicate Prevention:</strong> If <strong>2 or 3 teachers</strong> teach <strong>{selectedSubjectForAction || 'this subject'}</strong> in the same examination class, <strong>only ONE teacher should fill and submit the marks</strong> to avoid duplicate or overwritten entries.
+                </li>
+              </ul>
+            </div>
+
+            {/* Admin Freeze / Authorization Status */}
+            {isMarkEntryAuthorized ? (
+              <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 p-3 rounded-lg text-xs font-bold flex items-center justify-between">
+                <span>📢 NOTICE: Your account is AUTHORIZED for Pre-Mock / Mock marks entry (/100).</span>
+                <span className="bg-emerald-500/20 px-2 py-0.5 rounded text-[10px] text-emerald-300">AUTHORIZED</span>
+              </div>
+            ) : (
+              <div className="bg-rose-500/10 border border-rose-500/30 text-rose-400 p-3 rounded-lg text-xs font-bold flex items-center justify-between">
+                <span>🔒 FROZEN: Mark entry for your account has been FROZEN by Admin. Pre-Mock & Mock entry is locked.</span>
+                <span className="bg-rose-500/20 px-2 py-0.5 rounded text-[10px] text-rose-300">FROZEN</span>
+              </div>
+            )}
+
+            {/* Selectors */}
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                  Examination Type
+                </label>
+                <select
+                  value={selectedMockExamType}
+                  onChange={(e) => setSelectedMockExamType(e.target.value)}
+                  className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-3 text-sm text-amber-200 font-bold focus:outline-none"
+                >
+                  <option value="PRE_MOCK">PRE-MOCK (/100)</option>
+                  <option value="MOCK">MOCK (/100)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                  Select Subject
+                </label>
+                <select
+                  value={selectedSubjectForAction}
+                  onChange={(e) => {
+                    setClassStudents([]);
+                    setSelectedSubjectForAction(e.target.value);
+                  }}
+                  className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-3 text-sm text-amber-100 font-bold focus:outline-none"
+                >
+                  {(teacherProfile?.subjects || []).map((sub, i) => (
+                    <option key={i} value={sub}>{sub}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                  Examination Class
+                </label>
+                <select
+                  value={selectedClassForAction}
+                  onChange={(e) => {
+                    setClassStudents([]);
+                    setSelectedClassForAction(e.target.value);
+                  }}
+                  className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-3 text-sm text-amber-100 font-bold focus:outline-none"
+                >
+                  {examClassesForSelectedSubject.length > 0 ? (
+                    examClassesForSelectedSubject.map((cls, i) => (
+                      <option key={i} value={cls}>{cls}</option>
+                    ))
+                  ) : (
+                    <option value="">No Exam Class for This Subject</option>
+                  )}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">
+                  Trade / Series
+                </label>
+                <select
+                  value={selectedTrade}
+                  onChange={(e) => setSelectedTrade(e.target.value)}
+                  className="w-full bg-[#1f2937] border border-gray-700 rounded-lg p-3 text-sm text-amber-100 font-bold focus:outline-none"
+                >
+                  <option value="ALL">All Trades / Series</option>
+                  {Array.isArray(assignedTradesForClass) &&
+                    assignedTradesForClass
+                      .filter((t) => t !== 'N/A')
+                      .map((t, idx) => {
+                        const codeVal = typeof t === 'string' ? t : t.code;
+                        const displayVal = typeof t === 'string' ? t : (t.name ? `${t.code} - ${t.name}` : t.code);
+                        return (
+                          <option key={idx} value={codeVal}>{displayVal}</option>
+                        );
+                      })}
+                </select>
+              </div>
+            </div>
+
+            {examClassesForSelectedSubject.length === 0 ? (
+              <div className="text-center py-8 px-4 bg-[#1a2234] rounded-lg border border-dashed border-gray-700 text-xs text-gray-300">
+                No examination class (Form 4/5, Year 4/5, Lower/Upper Sixth) is assigned for <strong>{selectedSubjectForAction}</strong>. Switch subjects above to select an examination class.
+              </div>
+            ) : (
+              <>
+                <div className="overflow-x-auto rounded-lg border border-[#0f5231] bg-[#0f5231] shadow-xl">
+                  <table className="w-full text-left text-sm border-collapse">
+                    <thead>
+                      <tr className="bg-[#134e35] text-white text-xs uppercase tracking-wider">
+                        <th className="p-3 border-r border-emerald-900/40 w-12 text-center">Nº</th>
+                        <th className="p-3 border-r border-emerald-900/40 text-center">Matricule / Code</th>
+                        <th className="p-3 border-r border-emerald-900/40">Student Name</th>
+                        <th className="p-3 border-r border-emerald-900/40 text-center">Trade / Series</th>
+                        <th className="p-3 border-r border-emerald-900/40 text-center w-36">
+                          {selectedMockExamType} (/100)
+                        </th>
+                        
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-emerald-900/30 bg-[#063321] text-white">
+                      {isLoadingMockMarks ? (
+                        <tr>
+                          <td colSpan="6" className="p-6 text-center text-emerald-200">Loading {selectedMockExamType} sheet...</td>
+                        </tr>
+                      ) : visibleStudents && visibleStudents.length > 0 ? (
+                        visibleStudents.map((student, idx) => {
+                          const rawScore = mockMarksRecords[student.id] ?? '';
+                          
+                          return (
+                            <tr key={student.id || idx} className="hover:bg-[#0b422c] transition-colors">
+                              <td className="p-3 border-r border-emerald-900/40 text-center font-bold text-gray-300">{idx + 1}</td>
+                              <td className="p-3 border-r border-emerald-900/40 text-center font-mono text-emerald-300 text-xs">
+                                {student.unique_code || student.matricule || '-'}
+                              </td>
+                              <td className="p-3 border-r border-emerald-900/40 font-extrabold text-white">
+                                {student.full_name || student.fullName || student.name}
+                              </td>
+                              <td className="p-3 border-r border-emerald-900/40 text-center text-xs font-semibold text-amber-200">
+                                {student.trades_series || student.trade_series || student.series || student.trade || '-'}
+                              </td>
+                              <td className="p-2 border-r border-emerald-900/40 text-center">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min="0"
+                                  max="100"
+                                  disabled={!isMarkEntryAuthorized}
+                                  value={rawScore}
+                                  onChange={(e) => handleMockMarkChange(student.id, e.target.value)}
+                                  placeholder="0 - 100"
+                                  className="w-full text-center font-bold text-sm bg-slate-900 border border-slate-700 rounded p-1.5 text-emerald-300 focus:outline-none focus:border-amber-400 disabled:opacity-50"
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })
+                      ) : (
+                        <tr>
+                          <td colSpan="5" className="p-6 text-center text-emerald-200 italic">
+                            No enrolled students found for {selectedClassForAction}.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {mockSuccessBanner && (
+  <div
+    onClick={() => setMockSuccessBanner(null)}
+    className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+  >
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="w-full max-w-md bg-[#064e3b] border-2 border-[#10b981] rounded-2xl p-5 shadow-2xl text-emerald-100 flex items-start gap-3"
+    >
+      <div className="text-3xl">&#9989;</div>
+      <div className="flex-1">
+        <h4 className="font-extrabold text-base text-white mb-1">
+          {selectedMockExamType} Marks Uploaded
+        </h4>
+        <p className="text-sm leading-relaxed text-emerald-200">{mockSuccessBanner}</p>
+        <p className="text-[11px] text-emerald-300/80 mt-2">Auto-closing in 4 seconds...</p>
+      </div>
+      <button
+        type="button"
+        onClick={() => setMockSuccessBanner(null)}
+        className="text-emerald-300 hover:text-white font-bold text-xl px-1"
+      >
+        &times;
+      </button>
+    </div>
+  </div>
+)}
+                <div className="pt-4 border-t border-gray-800 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={submitMockMarks}
+                    disabled={!isMarkEntryAuthorized}
+                    className="w-full sm:w-auto bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-6 py-3 rounded-lg transition-all active:scale-95 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    Upload & Submit {selectedMockExamType} Marks (/100)
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         {/* PROFILE TAB */}
         {activeTab === 'profile' && (
           <div className="bg-[#111827] border border-gray-800 p-8 rounded-xl max-w-2xl mx-auto shadow-2xl space-y-6">

@@ -93,24 +93,24 @@ function normalizeSeries(val) {
 }
 
 function resolveGrade(numericVal, isALevel) {
-  if (typeof calculateGradeFrom100 === 'function') {
-    const res = calculateGradeFrom100(numericVal, 'General Education', isALevel);
-    if (res) return res;
+  if (numericVal === '' || numericVal === null || numericVal === undefined || Number.isNaN(Number(numericVal))) {
+    return '';
   }
+  const s = Number(numericVal);
   if (isALevel) {
-    if (numericVal >= 80) return 'A';
-    if (numericVal >= 70) return 'B';
-    if (numericVal >= 60) return 'C';
-    if (numericVal >= 50) return 'D';
-    if (numericVal >= 40) return 'E';
-    if (numericVal >= 35) return 'O';
+    if (s >= 80) return 'A';
+    if (s > 69.5) return 'B';
+    if (s >= 60) return 'C';
+    if (s >= 50) return 'D';
+    if (s >= 40) return 'E';
+    if (s >= 30.5) return 'O';
     return 'F';
   }
-  if (numericVal >= 80) return 'A';
-  if (numericVal >= 65) return 'B';
-  if (numericVal >= 50) return 'C';
-  if (numericVal >= 40) return 'D';
-  if (numericVal >= 30) return 'E';
+  if (s > 75) return 'A';
+  if (s >= 60) return 'B';
+  if (s >= 49) return 'C';
+  if (s > 35) return 'D';
+  if (s >= 25.5) return 'E';
   return 'U';
 }
 
@@ -619,13 +619,12 @@ export default function GeneralMock({
     }
 
     try {
-      const { data, error } = await supabase
-        .from('mockmarks')
-        .select('*')
-        .eq('school_id', effectiveSchoolId)
-        .eq('section', sectionName)
-        .eq('exam_type', examType)
-        .eq('academic_year', currentAcademicYear);
+    const { data, error } = await supabase
+     .from('mockmarks')
+     .select('*')
+     .eq('school_id', effectiveSchoolId)
+     .eq('exam_type', examType)
+     .eq('academic_year', currentAcademicYear);
 
       if (error) {
         setLastSaveError(error.message);
@@ -687,7 +686,7 @@ export default function GeneralMock({
           }
 
           const row = payload.new;
-          if (!row || row.section !== sectionName || row.exam_type !== examType) return;
+          if (!row || row.exam_type !== examType) return;
           if (row.academic_year && row.academic_year !== currentAcademicYear) return;
 
           setMarksData((prev) => {
@@ -1161,7 +1160,11 @@ export default function GeneralMock({
             m.mark_100 !== null &&
             (allocatedNames.size === 0 ||
               allocatedNames.has(String(m.subject_name || '').toLowerCase()))
-        );
+        )
+        .map((m) => ({
+          ...m,
+          letter_grade: resolveGrade(Number(m.mark_100), isALevel)
+        }));
 
       const passedSubjects = studentMarks
         .filter((m) => checkIsPassing(m.letter_grade, isALevel))
@@ -1219,7 +1222,8 @@ export default function GeneralMock({
           candidateIds.has(stu.id)
         ) {
           sat += 1;
-          if (checkIsPassing(rec.letter_grade, isALevel)) {
+          const computedGrade = resolveGrade(Number(rec.mark_100), isALevel);
+          if (checkIsPassing(computedGrade, isALevel)) {
             passed += 1;
           }
         }
@@ -1880,7 +1884,7 @@ export default function GeneralMock({
                               : '';
 
                             const hasAnyMark = displayVal !== '';
-                            const liveGrade = hasSavedMark ? record?.letter_grade || '' : '';
+                            const liveGrade = hasSavedMark ? resolveGrade(Number(record.mark_100), examLevel === 'A_LEVEL') : '';
 
                             return (
                               <td
