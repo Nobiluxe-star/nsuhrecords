@@ -5,6 +5,7 @@ import { useState, useRef, useEffect } from 'react';
 import { createClient } from '@supabase/supabase-js';
 import { getTeacherLockStatus, toggleTeacherLockStatus } from '../../../lib/markLockService';
 import { useAcademicConfigs } from '../context/AcademicConfigsContext';
+import { getCurrentAcademicYear } from '../../../lib/academicYear';
 const supabase = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY);
 
 import { 
@@ -274,7 +275,7 @@ useEffect(() => {
     const phoneSuffix = cleanPhone.length >= 3 ? cleanPhone.slice(-3) : '000';
 
     // Single source of truth: extract '26' dynamically from getAcademicYear()
-    const fullYear = typeof getAcademicYear === 'function' ? getAcademicYear() : new Date().getFullYear().toString();
+    const fullYear = getCurrentAcademicYear();
     const yearSuffix = fullYear.substring(2, 4);
     const randomLetter = String.fromCharCode(65 + Math.floor(Math.random() * 26));
 
@@ -475,7 +476,7 @@ const handleDeleteTeacher = async (teacherIdToDelete) => {
       picture: teacherPhotoPreview || null,
       signup_link: generatedLink,
       role: 'teacher',
-      academic_year: activeSchool?.academic_year || (typeof getAcademicYear === 'function' ? getAcademicYear() : '2025/2026'),
+      academic_year: getCurrentAcademicYear(),
       qualification: teacherQualification,
       photo_url: teacherPhotoPreview || null,
     };
@@ -489,7 +490,7 @@ if (teacherToEdit) {
       const res = await supabase
         .from('teachers')
         .update(updateFields)
-        .eq('teacher_id', targetId)
+        .or(`teacher_id.eq.${targetId},id.eq.${targetId}`)
         .eq('school_id', activeSchoolId)
         .select('*');
 

@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
 import { supabase } from '../../../lib/supabase';
 import { getCurrentAcademicYear } from '../../../lib/academicYear';
 import {
@@ -8,9 +10,8 @@ import {
   TECHNICAL_COMMERCIAL_CATALOG,
   ALL_SUBJECTS_LIST
 } from '../../../lib/academicCatalog';
-import { calculateGradeFrom100, isPassingGrade } from './mockExamService';
 
-const IDB_NAME = 'ClassLogsTechnicalCommercialMockDB_v2';
+const IDB_NAME = 'ClassLogsTechnicalCommercialMockDB_v4';
 const IDB_STORE = 'tech_com_mock_cache';
 
 function openMockIDB() {
@@ -97,6 +98,48 @@ function normalizeTrade(val) {
   return s;
 }
 
+// Non-conflicting MINSEC / CGCEB TVEE Specialty Code resolver (preserves assigned trade names)
+function resolveMinsecSpecialtyBadge(tradeName) {
+  const t = String(tradeName || '').toLowerCase().trim();
+  if (!t || t === 'general commercial') {
+    return { code: 'STT-GEN', label: 'Commercial (STT)' };
+  }
+  if (t.includes('account') || t.includes('acc') || t.includes('cg')) {
+    return { code: 'ACC (CG)', label: 'Accounting' };
+  }
+  if (t.includes('market') || t.includes('mkt') || t.includes('sales')) {
+    return { code: 'MKT (ACC)', label: 'Marketing' };
+  }
+  if (
+    t.includes('secretar') ||
+    t.includes('sac') ||
+    t.includes('aca') ||
+    t.includes('office') ||
+    t.includes('admin')
+  ) {
+    return { code: 'SAC (ACA)', label: 'Secretarial Admin & Comm.' };
+  }
+  if (
+    t.includes('tax') ||
+    t.includes('tims') ||
+    t.includes('fig') ||
+    t.includes('fiscal') ||
+    t.includes('info')
+  ) {
+    return { code: 'TIMS (FIG)', label: 'Taxation & Info Systems' };
+  }
+  if (t.includes('home') || t.includes('hec') || t.includes('esf') || t.includes('nutrition')) {
+    return { code: 'HEC (ESF)', label: 'Home Economics' };
+  }
+  if (t.includes('bank') || t.includes('financ')) {
+    return { code: 'BFN (BF)', label: 'Banking & Finance' };
+  }
+  if (t.includes('insur')) {
+    return { code: 'INS (ASS)', label: 'Insurance' };
+  }
+  return { code: 'STT-TVEE', label: tradeName };
+}
+
 // Lazy getters to avoid circular-import TDZ during Next.js static prerendering
 let _cachedSubjectCatalogMap = null;
 function getSubjectCatalogMap() {
@@ -117,6 +160,209 @@ function getSubjectCatalogMap() {
   return map;
 }
 
+// Official MINSEC / CGCEB TVEE Commercial Subject Code & Module Classifier
+// Uses exact MINSEC curriculum structure (no coefficient-size guessing)
+// Returns: { minsecCode, moduleType: 'SPECIALTY' | 'RELATED' | 'GENERAL' | 'EXCLUDED' }
+function resolveMinsecCommercialSubjectMeta(subjectName, tradeName = '', isAdvanced = false) {
+  const s = String(subjectName || '').toLowerCase().trim();
+  const t = String(tradeName || '').toLowerCase().trim();
+
+  // Exclude non-GCE complementary subjects (Sports & Physical Education, Manual Labour)
+  if (
+    s.includes('sport') ||
+    s.includes('physical education') ||
+    s.includes('manual labour') ||
+    s.includes('manual labor')
+  ) {
+    return { minsecCode: 'COMP', moduleType: 'EXCLUDED' };
+  }
+
+  const isAccTrade = t.includes('account') || t.includes('acc') || t.includes('cg');
+  const isMktTrade = t.includes('market') || t.includes('mkt') || t.includes('sales');
+  const isSacTrade =
+    t.includes('secretar') || t.includes('sac') || t.includes('aca') || t.includes('office');
+  const isTimsTrade = t.includes('tax') || t.includes('tims') || t.includes('fig');
+  const isHecTrade = t.includes('home') || t.includes('hec') || t.includes('esf');
+
+  // === ACCOUNTING (ACC / CG) EXACT MINSEC CURRICULUM ===
+  // Core Subjects: OHADA Financial Accounting, International Financial Accounting, Corporate Accounting,
+  // Cost and Management Accounting, Computer-Aided Accounting, Information Technology
+  if (s.includes('ohada financial accounting') || (s.includes('financial accounting') && !s.includes('international'))) {
+    return {
+      minsecCode: isAdvanced ? '7005' : '5005',
+      moduleType: isMktTrade || isSacTrade ? 'RELATED' : 'SPECIALTY'
+    };
+  }
+  if (s.includes('international financial accounting') || s.includes('international accounting')) {
+    return {
+      minsecCode: isAdvanced ? '7012' : '5012',
+      moduleType: isAccTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('corporate accounting') || s.includes('company accounting')) {
+    return {
+      minsecCode: isAdvanced ? '7008' : '5008',
+      moduleType: isAccTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('cost and management accounting') || s.includes('cost accounting') || s.includes('management accounting') || s.includes('financial reporting')) {
+    return {
+      minsecCode: isAdvanced ? '7010' : '5010',
+      moduleType: isAccTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('computer-aided accounting') || s.includes('computer aided accounting')) {
+    return {
+      minsecCode: isAdvanced ? '7015' : '5015',
+      moduleType: isAccTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('information technology') || s === 'it' || s.includes('ict') || s.includes('information and communication')) {
+    return {
+      minsecCode: isAdvanced ? '7018' : '5018',
+      moduleType: isAccTrade ? 'SPECIALTY' : 'GENERAL'
+    };
+  }
+
+  // === MARKETING (MKT / ACC) SPECIALTY SUBJECTS ===
+  if (s.includes('product mastery')) {
+    return {
+      minsecCode: isAdvanced ? '7060' : '5060',
+      moduleType: isMktTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('sales method') || s.includes('marketing')) {
+    return {
+      minsecCode: isAdvanced ? '7065' : '5065',
+      moduleType: isMktTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('digital marketing')) {
+    return {
+      minsecCode: isAdvanced ? '7070' : '5070',
+      moduleType: isMktTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+
+  // === SECRETARIAL ADMINISTRATION & COMMUNICATION (SAC / ACA) ===
+  if (s.includes('office practice') || s.includes('administrative')) {
+    return {
+      minsecCode: isAdvanced ? '7090' : '5090',
+      moduleType: isSacTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('professional communication') || s.includes('secretarial')) {
+    return {
+      minsecCode: isAdvanced ? '7095' : '5095',
+      moduleType: isSacTrade ? 'SPECIALTY' : isAccTrade ? 'GENERAL' : 'RELATED'
+    };
+  }
+  if (s.includes('information processing') || s.includes('typewriting') || s.includes('word processing') || s.includes('shorthand')) {
+    return {
+      minsecCode: isAdvanced ? '7100' : '5100',
+      moduleType: isSacTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+
+  // === TAXATION & INFO MANAGEMENT SYSTEMS (TIMS / FIG) ===
+  if (s.includes('taxation') || s.includes('fiscal')) {
+    return {
+      minsecCode: isAdvanced ? '7025' : '5025',
+      moduleType: isTimsTrade || isAccTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+
+  // === HOME ECONOMICS (HEC / ESF) ===
+  if (s.includes('food') && s.includes('nutrition')) {
+    return {
+      minsecCode: isAdvanced ? '7035' : '5035',
+      moduleType: isHecTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('resource management') || s.includes('home studies')) {
+    return {
+      minsecCode: isAdvanced ? '7040' : '5040',
+      moduleType: isHecTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+  if (s.includes('family life') || s.includes('gerontology')) {
+    return {
+      minsecCode: isAdvanced ? '7045' : '5045',
+      moduleType: isHecTrade || !t ? 'SPECIALTY' : 'RELATED'
+    };
+  }
+
+  // === RELATED SUBJECTS (Business Mathematics, Entrepreneurship, Economics) ===
+  if (s.includes('business math') || s.includes('financial math')) {
+    return {
+      minsecCode: isAdvanced ? '7020' : '5020',
+      moduleType: 'RELATED'
+    };
+  }
+  if (s.includes('entrepreneurship')) {
+    return {
+      minsecCode: isAdvanced ? '7055' : '5055',
+      moduleType: 'RELATED'
+    };
+  }
+  if (s.includes('economics')) {
+    return {
+      minsecCode: isAdvanced ? '0725' : '0525',
+      moduleType: 'RELATED'
+    };
+  }
+
+  // === ELECTIVE / POOL COMMERCIAL SUBJECTS (Commerce & Finance, Business Management, Law) ===
+  if (s.includes('commerce')) {
+    return {
+      minsecCode: isAdvanced ? '7030' : '0520',
+      moduleType: isAccTrade ? 'GENERAL' : 'RELATED'
+    };
+  }
+  if (s.includes('business management')) {
+    return {
+      minsecCode: isAdvanced ? '7050' : '5050',
+      moduleType: isAccTrade ? 'GENERAL' : 'RELATED'
+    };
+  }
+  if (s.includes('law') || s.includes('legislation')) {
+    return {
+      minsecCode: isAdvanced ? '0760' : '5030',
+      moduleType: isAccTrade ? 'GENERAL' : 'RELATED'
+    };
+  }
+
+  // === POOL / COMPULSORY GENERAL SUBJECTS ===
+  if (s.includes('english')) {
+    return { minsecCode: isAdvanced ? '0730' : '0530', moduleType: 'GENERAL' };
+  }
+  if (s.includes('french')) {
+    return { minsecCode: isAdvanced ? '0745' : '0545', moduleType: 'GENERAL' };
+  }
+  if (s.includes('citizenship') || s.includes('civics')) {
+    return { minsecCode: '0562', moduleType: 'GENERAL' };
+  }
+  if (s.includes('pure math')) {
+    return { minsecCode: '0770', moduleType: 'GENERAL' };
+  }
+  if (s.includes('math')) {
+    return { minsecCode: isAdvanced ? '0770' : '0570', moduleType: 'GENERAL' };
+  }
+  if (s.includes('computer science')) {
+    return { minsecCode: isAdvanced ? '0795' : '0595', moduleType: 'GENERAL' };
+  }
+
+  // Fallback by catalog category (never by coefficient magnitude)
+  const catalogCategory = getSubjectCatalogMap().get(s) || '';
+  if (catalogCategory === 'Commercial Subjects') {
+    return { minsecCode: isAdvanced ? '7000' : '5000', moduleType: 'SPECIALTY' };
+  }
+  return {
+    minsecCode: isAdvanced ? '0700' : '0500',
+    moduleType: 'GENERAL'
+  };
+}
+
 let _cachedCommercialCatalogSet = null;
 function getCommercialCatalogSet() {
   if (_cachedCommercialCatalogSet) return _cachedCommercialCatalogSet;
@@ -135,22 +381,6 @@ function getCommercialCatalogSet() {
     // Ignore until module initialization completes
   }
   return set;
-}
-
-function classifyCommercialSubject(subjectName, coeff = 1) {
-  const cleanName = String(subjectName || '').toLowerCase().trim();
-  const numCoeff = Number(coeff) || 1;
-  const catalogCategory = getSubjectCatalogMap().get(cleanName) || '';
-
-  if (catalogCategory === 'Commercial Subjects') {
-    return 'SPECIALTY';
-  }
-
-  if (catalogCategory === 'General Core Subjects') {
-    return numCoeff >= 3 ? 'RELATED' : 'GENERAL';
-  }
-
-  return numCoeff >= 4 ? 'SPECIALTY' : 'RELATED';
 }
 
 // Strict Commercial class guard — rejects Industrial (Y4Ind/Y5Ind), Grammar (Form 4A/5A/L6S/U6A), etc.
@@ -222,37 +452,46 @@ function isAdvancedCommercialLevel(examLevel) {
   );
 }
 
+// EXACT MINSEC Pre-Mock & Mock Grading Scale for Technical & Vocational Education (TVEE)
+// TVEE Intermediate (Form 4 & Form 5): A (80-100), B (70-79.9), C (50-69.9), D (40-49.9), E (30-39.9), U (0-29.9)
+// TVEE Advanced (Lower & Upper Sixth): A (80-100), B (70-79.9), C (60-69.9), D (50-59.9), E (45-49.9), O (35-44.9), F (0-34.9)
 function resolveCommercialGrade(numericVal, isAdvanced) {
-  if (typeof calculateGradeFrom100 === 'function') {
-    const res = calculateGradeFrom100(numericVal, 'Technical Commercial', isAdvanced);
-    if (res) return res;
-  }
+  const score = Number(numericVal);
+  if (Number.isNaN(score)) return '';
   if (isAdvanced) {
-    if (numericVal >= 80) return 'A';
-    if (numericVal >= 70) return 'B';
-    if (numericVal >= 60) return 'C';
-    if (numericVal >= 50) return 'D';
-    if (numericVal >= 40) return 'E';
-    if (numericVal >= 35) return 'O';
+    if (score >= 80) return 'A';
+    if (score >= 70) return 'B';
+    if (score >= 60) return 'C';
+    if (score >= 50) return 'D';
+    if (score >= 45) return 'E';
+    if (score >= 35) return 'O';
     return 'F';
   }
-  if (numericVal >= 80) return 'A';
-  if (numericVal >= 65) return 'B';
-  if (numericVal >= 50) return 'C';
-  if (numericVal >= 40) return 'D';
-  if (numericVal >= 30) return 'E';
+  if (score >= 80) return 'A';
+  if (score >= 70) return 'B';
+  if (score >= 50) return 'C';
+  if (score >= 40) return 'D';
+  if (score >= 30) return 'E';
   return 'U';
 }
 
 function checkCommercialPassing(grade, isAdvanced) {
   if (!grade) return false;
-  if (typeof isPassingGrade === 'function') {
-    return Boolean(isPassingGrade(grade, 'Technical Commercial', isAdvanced));
-  }
   const g = String(grade).toUpperCase().trim();
   if (isAdvanced) return ['A', 'B', 'C', 'D', 'E'].includes(g);
   return ['A', 'B', 'C'].includes(g);
 }
+
+const GRADE_QUALITY_ORDER = {
+  A: 7,
+  B: 6,
+  C: 5,
+  D: 4,
+  E: 3,
+  O: 2,
+  U: 1,
+  F: 0
+};
 
 export default function CommercialMock({
   schoolId,
@@ -262,12 +501,14 @@ export default function CommercialMock({
   canEnterMarks = true,
   onClose
 }) {
-  const [examType, setExamType] = useState('MOCK'); // 'PRE_MOCK' or 'MOCK'
+  // Default to PRE_MOCK so teacher & admin Pre-Mock ledgers align immediately
+  const [examType, setExamType] = useState('PRE_MOCK'); // 'PRE_MOCK' or 'MOCK'
   const [examLevel, setExamLevel] = useState('');
   const [selectedTrade, setSelectedTrade] = useState('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [highlightedIds, setHighlightedIds] = useState([]);
   const [viewMode, setViewMode] = useState('compiled'); // 'compiled' or 'grid'
+  const [pdfPaperSize, setPdfPaperSize] = useState('a4'); // 'a4' | 'a3'
   const [showMinsecPreview, setShowMinsecPreview] = useState(false);
 
   const [dbStudents, setDbStudents] = useState([]);
@@ -283,6 +524,9 @@ export default function CommercialMock({
 
   const saveTimersRef = useRef({});
   const gridScrollRef = useRef(null);
+  const compiledScrollRef = useRef(null);
+  const sessionRestoredRef = useRef(false);
+  const pendingScrollRestoreRef = useRef(null);
 
   const currentAcademicYear = useMemo(() => getCurrentAcademicYear(), []);
   const sectionName = 'Technical Commercial';
@@ -337,7 +581,7 @@ export default function CommercialMock({
 
   useEffect(() => {
     if (!effectiveSchoolId) return;
-    const tenantCacheKey = `cl_techcom_v2_tenant_${effectiveSchoolId}`;
+    const tenantCacheKey = `cl_techcom_v4_tenant_${effectiveSchoolId}`;
     const cachedTenant = readLocalJson(tenantCacheKey, null);
     if (cachedTenant && !tenantDetails) {
       setTenantDetails(cachedTenant);
@@ -382,7 +626,7 @@ export default function CommercialMock({
           if (!active) return;
           if (bySchoolId) {
             setTenantDetails(bySchoolId);
-            writeLocalJson(`cl_techcom_v2_tenant_${bySchoolId.school_id || bySchoolId.id}`, bySchoolId);
+            writeLocalJson(`cl_techcom_v4_tenant_${bySchoolId.school_id || bySchoolId.id}`, bySchoolId);
             return;
           }
 
@@ -395,7 +639,7 @@ export default function CommercialMock({
           if (!active) return;
           if (byRowId) {
             setTenantDetails(byRowId);
-            writeLocalJson(`cl_techcom_v2_tenant_${byRowId.school_id || byRowId.id}`, byRowId);
+            writeLocalJson(`cl_techcom_v4_tenant_${byRowId.school_id || byRowId.id}`, byRowId);
             return;
           }
         } catch (_) {
@@ -436,7 +680,7 @@ export default function CommercialMock({
     if (form4Cls) {
       options.push({
         value: form4Cls,
-        label: `${form4Cls} — CAP Commercial`,
+        label: `${form4Cls} — TVEE Intermediate (Year 4)`,
         matchClasses: [form4Cls],
         matchPredicate: isForm4CommercialClass
       });
@@ -445,7 +689,7 @@ export default function CommercialMock({
     if (form5Cls) {
       options.push({
         value: form5Cls,
-        label: `${form5Cls} — TVEE Intermediate`,
+        label: `${form5Cls} — TVEE Intermediate (Year 5)`,
         matchClasses: [form5Cls],
         matchPredicate: isForm5CommercialClass
       });
@@ -454,7 +698,7 @@ export default function CommercialMock({
     if (form4Cls && form5Cls) {
       options.push({
         value: 'COMBINED_F4_F5_COM',
-        label: `${form4Cls} & ${form5Cls} (Both Combined)`,
+        label: `${form4Cls} & ${form5Cls} — TVEE Intermediate Combined`,
         matchClasses: [form4Cls, form5Cls],
         matchPredicate: (c) => isForm4CommercialClass(c) || isForm5CommercialClass(c)
       });
@@ -463,7 +707,7 @@ export default function CommercialMock({
     if (lowerSixthCls) {
       options.push({
         value: lowerSixthCls,
-        label: `${lowerSixthCls} — Probatoire Commercial (ProCom)`,
+        label: `${lowerSixthCls} — TVEE Advanced (Lower Sixth)`,
         matchClasses: [lowerSixthCls],
         matchPredicate: isLowerSixthCommercialClass
       });
@@ -472,7 +716,7 @@ export default function CommercialMock({
     if (upperSixthCls) {
       options.push({
         value: upperSixthCls,
-        label: `${upperSixthCls} — Baccalauréat Commercial (BaCom)`,
+        label: `${upperSixthCls} — TVEE Advanced (Upper Sixth)`,
         matchClasses: [upperSixthCls],
         matchPredicate: isUpperSixthCommercialClass
       });
@@ -481,6 +725,46 @@ export default function CommercialMock({
     return options;
   }, []);
 
+  // Restore last reading state (examType, examLevel, selectedTrade, viewMode, pdfPaperSize, scroll position)
+  useEffect(() => {
+    if (!effectiveSchoolId || levelOptions.length === 0 || sessionRestoredRef.current) return;
+    sessionRestoredRef.current = true;
+
+    const sessionKey = `cl_techcom_v4_session_${effectiveSchoolId}`;
+    const saved = readLocalJson(sessionKey, null);
+
+    if (saved && typeof saved === 'object') {
+      if (saved.examType === 'PRE_MOCK' || saved.examType === 'MOCK') {
+        setExamType(saved.examType);
+      }
+      if (saved.examLevel && levelOptions.some((o) => o.value === saved.examLevel)) {
+        setExamLevel(saved.examLevel);
+      } else {
+        setExamLevel(levelOptions[0].value);
+      }
+      if (typeof saved.selectedTrade === 'string' && saved.selectedTrade) {
+        setSelectedTrade(saved.selectedTrade);
+      }
+      if (saved.viewMode === 'compiled' || saved.viewMode === 'grid') {
+        setViewMode(saved.viewMode);
+      }
+      if (saved.pdfPaperSize === 'a4' || saved.pdfPaperSize === 'a3') {
+        setPdfPaperSize(saved.pdfPaperSize);
+      }
+      if (typeof saved.searchQuery === 'string') {
+        setSearchQuery(saved.searchQuery);
+      }
+      pendingScrollRestoreRef.current = {
+        compiledTop: Number(saved.compiledTop) || 0,
+        gridTop: Number(saved.gridTop) || 0,
+        gridLeft: Number(saved.gridLeft) || 0,
+        windowY: Number(saved.windowY) || 0
+      };
+    } else {
+      setExamLevel(levelOptions[0].value);
+    }
+  }, [effectiveSchoolId, levelOptions]);
+
   useEffect(() => {
     if (levelOptions.length === 0) return;
     const stillValid = levelOptions.some((o) => o.value === examLevel);
@@ -488,6 +772,69 @@ export default function CommercialMock({
       setExamLevel(levelOptions[0].value);
     }
   }, [examLevel, levelOptions]);
+
+  const persistReadingSession = useCallback(
+    (overrideScroll = null) => {
+      if (!effectiveSchoolId || !sessionRestoredRef.current) return;
+      const sessionKey = `cl_techcom_v4_session_${effectiveSchoolId}`;
+      const existing = readLocalJson(sessionKey, {});
+      const payload = {
+        ...existing,
+        examType,
+        examLevel,
+        selectedTrade,
+        viewMode,
+        pdfPaperSize,
+        searchQuery,
+        compiledTop:
+          overrideScroll?.compiledTop ??
+          compiledScrollRef.current?.scrollTop ??
+          existing.compiledTop ??
+          0,
+        gridTop:
+          overrideScroll?.gridTop ??
+          gridScrollRef.current?.scrollTop ??
+          existing.gridTop ??
+          0,
+        gridLeft:
+          overrideScroll?.gridLeft ??
+          gridScrollRef.current?.scrollLeft ??
+          existing.gridLeft ??
+          0,
+        windowY:
+          overrideScroll?.windowY ??
+          (typeof window !== 'undefined' ? window.scrollY : existing.windowY ?? 0),
+        updatedAt: Date.now()
+      };
+      writeLocalJson(sessionKey, payload);
+      idbSet(sessionKey, payload);
+    },
+    [effectiveSchoolId, examType, examLevel, selectedTrade, viewMode, pdfPaperSize, searchQuery]
+  );
+
+  useEffect(() => {
+    persistReadingSession();
+  }, [persistReadingSession]);
+
+  // Restore saved table & page scroll position once data renders
+  useEffect(() => {
+    const target = pendingScrollRestoreRef.current;
+    if (!target) return;
+    const timer = setTimeout(() => {
+      if (compiledScrollRef.current && target.compiledTop > 0) {
+        compiledScrollRef.current.scrollTop = target.compiledTop;
+      }
+      if (gridScrollRef.current) {
+        if (target.gridTop > 0) gridScrollRef.current.scrollTop = target.gridTop;
+        if (target.gridLeft > 0) gridScrollRef.current.scrollLeft = target.gridLeft;
+      }
+      if (typeof window !== 'undefined' && target.windowY > 0) {
+        window.scrollTo({ top: target.windowY, behavior: 'auto' });
+      }
+      pendingScrollRestoreRef.current = null;
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [dbStudents, marksData, viewMode, examLevel]);
 
   const activeLevelOption = useMemo(() => {
     return levelOptions.find((o) => o.value === examLevel) || levelOptions[0] || null;
@@ -532,11 +879,11 @@ export default function CommercialMock({
     if (!effectiveSchoolId) return;
     let active = true;
 
-    const stuCacheKey = `cl_techcom_v2_students_${effectiveSchoolId}`;
-    const coeffCacheKey = `cl_techcom_v2_coeffs_${effectiveSchoolId}`;
-    const marksCacheKey = `cl_techcom_v2_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
-    const hlCacheKey = `cl_techcom_v2_highlights_${effectiveSchoolId}`;
-    const queueKey = `cl_techcom_v2_pending_queue_${effectiveSchoolId}`;
+    const stuCacheKey = `cl_techcom_v4_students_${effectiveSchoolId}`;
+    const coeffCacheKey = `cl_techcom_v4_coeffs_${effectiveSchoolId}`;
+    const marksCacheKey = `cl_techcom_v4_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
+    const hlCacheKey = `cl_techcom_v4_highlights_${effectiveSchoolId}`;
+    const queueKey = `cl_techcom_v4_pending_queue_${effectiveSchoolId}`;
 
     const localStu = readLocalJson(stuCacheKey, null);
     setDbStudents(Array.isArray(localStu) ? localStu : []);
@@ -587,7 +934,7 @@ export default function CommercialMock({
 
   useEffect(() => {
     if (!effectiveSchoolId) return;
-    const hlCacheKey = `cl_techcom_v2_highlights_${effectiveSchoolId}`;
+    const hlCacheKey = `cl_techcom_v4_highlights_${effectiveSchoolId}`;
     writeLocalJson(hlCacheKey, highlightedIds);
     idbSet(hlCacheKey, highlightedIds);
   }, [effectiveSchoolId, highlightedIds]);
@@ -639,7 +986,7 @@ export default function CommercialMock({
           });
           const cleanStudents = Array.from(uniqueMap.values());
           setDbStudents(cleanStudents);
-          const stuCacheKey = `cl_techcom_v2_students_${effectiveSchoolId}`;
+          const stuCacheKey = `cl_techcom_v4_students_${effectiveSchoolId}`;
           writeLocalJson(stuCacheKey, cleanStudents);
           idbSet(stuCacheKey, cleanStudents);
         }
@@ -649,7 +996,7 @@ export default function CommercialMock({
             (c) => c.school_id && tenantIdSet.has(String(c.school_id))
           );
           setCoeffRows(cleanCoeffs);
-          const coeffCacheKey = `cl_techcom_v2_coeffs_${effectiveSchoolId}`;
+          const coeffCacheKey = `cl_techcom_v4_coeffs_${effectiveSchoolId}`;
           writeLocalJson(coeffCacheKey, cleanCoeffs);
           idbSet(coeffCacheKey, cleanCoeffs);
         }
@@ -667,7 +1014,7 @@ export default function CommercialMock({
   const enqueueOfflineMark = useCallback(
     async (payload) => {
       if (!effectiveSchoolId) return;
-      const queueKey = `cl_techcom_v2_pending_queue_${effectiveSchoolId}`;
+      const queueKey = `cl_techcom_v4_pending_queue_${effectiveSchoolId}`;
       const existingQueue = readLocalJson(queueKey, []);
       const filteredQueue = (Array.isArray(existingQueue) ? existingQueue : []).filter(
         (item) =>
@@ -789,7 +1136,7 @@ export default function CommercialMock({
       return;
     }
 
-    const queueKey = `cl_techcom_v2_pending_queue_${effectiveSchoolId}`;
+    const queueKey = `cl_techcom_v4_pending_queue_${effectiveSchoolId}`;
     let queue = readLocalJson(queueKey, null);
     if (!Array.isArray(queue)) {
       queue = await idbGet(queueKey);
@@ -814,7 +1161,7 @@ export default function CommercialMock({
         ...rawItem,
         school_id: effectiveSchoolId
       };
-      const cacheKey = `cl_techcom_v2_marks_${effectiveSchoolId}_${normalizedItem.academic_year}_${normalizedItem.exam_type}`;
+      const cacheKey = `cl_techcom_v4_marks_${effectiveSchoolId}_${normalizedItem.academic_year}_${normalizedItem.exam_type}`;
       const res = await writeSingleMarkToDatabase(normalizedItem, cacheKey);
       if (!res.ok) {
         remaining.push(normalizedItem);
@@ -853,7 +1200,7 @@ export default function CommercialMock({
     };
   }, [flushPendingQueue]);
 
-  // 3. Fetch & Realtime Sync on `mockmarks`
+  // 3. Fetch & Realtime Sync on `mockmarks` (normalizing grade letters to exact MINSEC boundaries)
   const fetchLatestMockMarks = useCallback(async () => {
     if (!effectiveSchoolId) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -861,7 +1208,7 @@ export default function CommercialMock({
       return;
     }
 
-    const marksCacheKey = `cl_techcom_v2_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
+    const marksCacheKey = `cl_techcom_v4_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
 
     try {
       await supabase.rpc('set_active_school', { school_id: effectiveSchoolId });
@@ -893,11 +1240,16 @@ export default function CommercialMock({
             row.mark_100 !== undefined &&
             row.mark_100 !== ''
           ) {
-            map[`${row.student_id}_${row.subject_name}`] = row;
+            const rowIsAdv = isAdvancedCommercialLevel(row.classLevel || examLevel);
+            const minsecGrade = resolveCommercialGrade(Number(row.mark_100), rowIsAdv);
+            map[`${row.student_id}_${row.subject_name}`] = {
+              ...row,
+              letter_grade: minsecGrade || row.letter_grade
+            };
           }
         });
 
-        const queueKey = `cl_techcom_v2_pending_queue_${effectiveSchoolId}`;
+        const queueKey = `cl_techcom_v4_pending_queue_${effectiveSchoolId}`;
         const pendingQueue = readLocalJson(queueKey, []);
         if (Array.isArray(pendingQueue)) {
           pendingQueue.forEach((item) => {
@@ -920,16 +1272,16 @@ export default function CommercialMock({
     } catch (err) {
       console.warn('Using cached Commercial mockmarks offline:', err);
     }
-  }, [effectiveSchoolId, currentAcademicYear, examType, dbSectionCandidates, flushPendingQueue]);
+  }, [effectiveSchoolId, currentAcademicYear, examType, dbSectionCandidates, examLevel, flushPendingQueue]);
 
   useEffect(() => {
     if (!effectiveSchoolId) return;
-    const marksCacheKey = `cl_techcom_v2_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
+    const marksCacheKey = `cl_techcom_v4_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
 
     fetchLatestMockMarks();
 
     const channel = supabase
-      .channel(`mockmarks_techcom_v2_${effectiveSchoolId}_${examType}`)
+      .channel(`mockmarks_techcom_v4_${effectiveSchoolId}_${examType}`)
       .on(
         'postgres_changes',
         {
@@ -964,7 +1316,11 @@ export default function CommercialMock({
             if (row.mark_100 === null || row.mark_100 === undefined || row.mark_100 === '') {
               delete next[`${row.student_id}_${row.subject_name}`];
             } else {
-              next[`${row.student_id}_${row.subject_name}`] = row;
+              const rowIsAdv = isAdvancedCommercialLevel(row.classLevel || examLevel);
+              next[`${row.student_id}_${row.subject_name}`] = {
+                ...row,
+                letter_grade: resolveCommercialGrade(Number(row.mark_100), rowIsAdv)
+              };
             }
             writeLocalJson(marksCacheKey, next);
             idbSet(marksCacheKey, next);
@@ -977,13 +1333,20 @@ export default function CommercialMock({
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [effectiveSchoolId, currentAcademicYear, examType, dbSectionCandidates, fetchLatestMockMarks]);
+  }, [
+    effectiveSchoolId,
+    currentAcademicYear,
+    examType,
+    dbSectionCandidates,
+    examLevel,
+    fetchLatestMockMarks
+  ]);
 
   const persistMarkToDatabase = useCallback(
     async (student, subjectName, numericVal) => {
       if (!canEnterMarks || !effectiveSchoolId) return;
 
-      const marksCacheKey = `cl_techcom_v2_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
+      const marksCacheKey = `cl_techcom_v4_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
 
       if (numericVal === '' || numericVal === undefined || numericVal === null) {
         setSyncStatus('saving');
@@ -1096,7 +1459,7 @@ export default function CommercialMock({
       }
 
       const key = `${student.id}_${subjectName}`;
-      const marksCacheKey = `cl_techcom_v2_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
+      const marksCacheKey = `cl_techcom_v4_marks_${effectiveSchoolId}_${currentAcademicYear}_${examType}`;
 
       if (saveTimersRef.current[key]) {
         clearTimeout(saveTimersRef.current[key]);
@@ -1287,7 +1650,7 @@ export default function CommercialMock({
     [activeLevelOption]
   );
 
-  // Commercial specialties strictly from COMMERCIAL_TRADE_SERIES + Commercial records (never Industrial trades)
+  // Commercial specialties strictly from COMMERCIAL_TRADE_SERIES + Commercial records
   const availableTrades = useMemo(() => {
     const allowedSet = new Set();
     if (Array.isArray(COMMERCIAL_TRADE_SERIES)) {
@@ -1337,7 +1700,7 @@ export default function CommercialMock({
       });
   }, [sourceStudents, matchesSelectedLevel, selectedTrade, searchQuery]);
 
-  // Extract allocated subjects from school's `class_coefficients` + classify via imported `ALL_SUBJECTS_LIST`
+  // Extract allocated subjects from school's `class_coefficients` + MINSEC TVEE code & module classification
   const { allocatedSubjects, classTradeSubjectMap, subjectMetaMap } = useMemo(() => {
     const subjectMap = new Map();
     const perClassTradeMap = new Map();
@@ -1389,7 +1752,16 @@ export default function CommercialMock({
         if (!Number.isNaN(coeffVal) && coeffVal <= 0) return;
 
         const normKey = subName.toLowerCase();
-        const moduleType = classifyCommercialSubject(subName, coeffVal || 1);
+        const minsecMeta = resolveMinsecCommercialSubjectMeta(
+          subName,
+          rowTrade || (selectedTrade !== 'ALL' ? selectedTrade : ''),
+          isAdvanced
+        );
+        if (minsecMeta.moduleType === 'EXCLUDED') return;
+
+        const minsecCode = item.code || minsecMeta.minsecCode;
+        const moduleType = minsecMeta.moduleType;
+
         exactSet.add(subName);
         tradeFallbackSet.add(subName);
 
@@ -1397,21 +1769,22 @@ export default function CommercialMock({
           subjectMap.set(normKey, {
             id: normKey,
             name: subName,
-            code: item.code || subName,
+            code: minsecCode,
             coeff: coeffVal || 1,
             moduleType
           });
         } else {
           const existing = subjectMap.get(normKey);
-          if ((coeffVal || 1) >= 4 || moduleType === 'SPECIALTY') {
-            existing.coeff = Math.max(existing.coeff, coeffVal);
+          existing.coeff = Math.max(existing.coeff, coeffVal || 1);
+          if (moduleType === 'SPECIALTY') {
             existing.moduleType = 'SPECIALTY';
           }
         }
 
         metaLookup.set(`${tradeKey}::${normKey}`, {
           coeff: coeffVal || 1,
-          moduleType
+          moduleType,
+          minsecCode
         });
       });
     });
@@ -1421,7 +1794,7 @@ export default function CommercialMock({
       classTradeSubjectMap: perClassTradeMap,
       subjectMetaMap: metaLookup
     };
-  }, [coeffRows, matchesSelectedLevel, selectedTrade]);
+  }, [coeffRows, matchesSelectedLevel, selectedTrade, isAdvanced]);
 
   const isSubjectAllocatedToStudent = useCallback(
     (student, subjectName) => {
@@ -1459,13 +1832,14 @@ export default function CommercialMock({
     [classTradeSubjectMap]
   );
 
-  // Official MINSEC / TVEE Commercial Grading & Ranking Algorithm
+  // Official CGCEB / MINSEC TVEE Commercial Grading & Order-of-Merit Engine
   const rankedCandidates = useMemo(() => {
     const allocatedNames = new Set(allocatedSubjects.map((s) => s.name.toLowerCase()));
 
     const computed = candidates.map((student) => {
       const stuTrade = normalizeTrade(student.trades_series || student.series);
       const stuTradeKey = stuTrade.toLowerCase();
+      const minsecSpecialty = resolveMinsecSpecialtyBadge(stuTrade);
 
       const studentMarks = Object.keys(marksData)
         .filter((k) => k.startsWith(`${student.id}_`))
@@ -1480,23 +1854,39 @@ export default function CommercialMock({
               allocatedNames.has(String(m.subject_name || '').toLowerCase()))
         );
 
-      const passedSubjects = studentMarks
-        .filter((m) => checkCommercialPassing(m.letter_grade, isAdvanced))
+      const evaluatedMarks = studentMarks
         .map((m) => {
+          const cleanGrade = resolveCommercialGrade(Number(m.mark_100), isAdvanced);
           const subNorm = String(m.subject_name || '').toLowerCase();
+          const fallbackMeta = resolveMinsecCommercialSubjectMeta(
+            m.subject_name,
+            stuTrade,
+            isAdvanced
+          );
           const meta =
             subjectMetaMap.get(`${stuTradeKey}::${subNorm}`) ||
-            subjectMetaMap.get(`::${subNorm}`);
-          const moduleType =
-            meta?.moduleType || classifyCommercialSubject(m.subject_name, meta?.coeff || 1);
-          const coeff = meta?.coeff || 1;
+            subjectMetaMap.get(`::${subNorm}`) ||
+            fallbackMeta;
+
           return {
             ...m,
-            moduleType,
-            coeff
+            letter_grade: cleanGrade,
+            moduleType: meta.moduleType,
+            minsecCode: meta.minsecCode || fallbackMeta.minsecCode,
+            coeff: meta.coeff || 1,
+            isPassing: checkCommercialPassing(cleanGrade, isAdvanced)
           };
         })
+        .filter((m) => m.moduleType !== 'EXCLUDED');
+
+      const passedSubjects = evaluatedMarks
+        .filter((m) => m.isPassing)
         .sort((a, b) => {
+          // Order by Grade Quality (A -> B -> C -> D -> E), then Specialty first, then raw mark
+          const gDiff =
+            (GRADE_QUALITY_ORDER[b.letter_grade] || 0) -
+            (GRADE_QUALITY_ORDER[a.letter_grade] || 0);
+          if (gDiff !== 0) return gDiff;
           if (a.moduleType === 'SPECIALTY' && b.moduleType !== 'SPECIALTY') return -1;
           if (a.moduleType !== 'SPECIALTY' && b.moduleType === 'SPECIALTY') return 1;
           return (Number(b.mark_100) || 0) - (Number(a.mark_100) || 0);
@@ -1509,34 +1899,60 @@ export default function CommercialMock({
         (sum, item) => sum + (Number(item.mark_100) || 0),
         0
       );
+      const gradeQualityPoints = passedSubjects.reduce(
+        (sum, item) => sum + (GRADE_QUALITY_ORDER[item.letter_grade] || 0),
+        0
+      );
 
+      // Official CGCEB TVEE Specialty Pass Condition:
+      // Intermediate: >= 5 papers (incl. >= 2 Specialty & >= 1 Related)
+      // Advanced: >= 4 papers (incl. >= 2 Specialty & >= 2 Related)
       const isPassed = isAdvanced
         ? numPassed >= 4 && specialtyPassed >= 2 && relatedPassed >= 2
         : numPassed >= 5 && specialtyPassed >= 2 && relatedPassed >= 1;
 
+      const verdictCategory = isPassed
+        ? 'PASSED_SPECIALTY'
+        : numPassed > 0
+        ? 'SINGLE_SUBJECTS'
+        : 'FAILED';
+
       return {
         ...student,
         name: student.fullName || student.full_name || student.name || 'Candidate',
+        matriculeDisplay: student.unique_code || student.matricule || '',
         studentClass:
           student.classLevel ||
           student.class_name ||
           activeLevelOption?.matchClasses?.[0] ||
           examLevel,
         studentTrade: stuTrade || 'General Commercial',
-        recordedCount: studentMarks.length,
+        minsecSpecialtyCode: minsecSpecialty.code,
+        recordedCount: evaluatedMarks.length,
         passedSubjects,
         numPassed,
         specialtyPassed,
         relatedPassed,
         totalPassedScore,
-        isPassed
+        gradeQualityPoints,
+        isPassed,
+        verdictCategory
       };
     });
 
+    // Official TVEE Merit Order:
+    // 1. Passed Specialty first -> Single Subject Passes -> Failed
+    // 2. Total Number of Papers Passed (highest downward)
+    // 3. Number of Specialty Papers Passed
+    // 4. Grade Quality / Total Marks on Passed Papers
+    // 5. Alphabetical Candidate Name
     return computed.sort((a, b) => {
       if (a.isPassed !== b.isPassed) return a.isPassed ? -1 : 1;
       if (b.numPassed !== a.numPassed) return b.numPassed - a.numPassed;
       if (b.specialtyPassed !== a.specialtyPassed) return b.specialtyPassed - a.specialtyPassed;
+      if (b.gradeQualityPoints !== a.gradeQualityPoints) {
+        return b.gradeQualityPoints - a.gradeQualityPoints;
+      }
       if (b.totalPassedScore !== a.totalPassedScore) {
         return b.totalPassedScore - a.totalPassedScore;
       }
@@ -1557,6 +1973,7 @@ export default function CommercialMock({
     [rankedCandidates]
   );
 
+  // Group strictly by Specialty (mirroring official CGCEB / MINSEC TVEE publication layout)
   const groupedByTrade = useMemo(() => {
     const groups = new Map();
     rankedCandidates.forEach((stu) => {
@@ -1584,7 +2001,8 @@ export default function CommercialMock({
           candidateIds.has(stu.id)
         ) {
           sat += 1;
-          if (checkCommercialPassing(rec.letter_grade, isAdvanced)) {
+          const cleanGrade = resolveCommercialGrade(Number(rec.mark_100), isAdvanced);
+          if (checkCommercialPassing(cleanGrade, isAdvanced)) {
             passed += 1;
           }
         }
@@ -1593,6 +2011,7 @@ export default function CommercialMock({
       const rate = sat > 0 ? ((passed / sat) * 100).toFixed(2) : '0.00';
       return {
         subject: subj.name,
+        minsecCode: subj.code,
         coeff: subj.coeff,
         moduleType: subj.moduleType,
         sat,
@@ -1609,137 +2028,289 @@ export default function CommercialMock({
 
   const activeLevelTitle = activeLevelOption?.label || examLevel;
 
+  // One-Click Direct Vector PDF Download (A4 & A3 compatible — no print popup)
   const handleOneClickDownloadPdf = useCallback(() => {
-    if (typeof window === 'undefined') return;
+    const isA3 = pdfPaperSize === 'a3';
+    const doc = new jsPDF({
+      orientation: isA3 ? 'landscape' : 'portrait',
+      unit: 'mm',
+      format: isA3 ? 'a3' : 'a4'
+    });
+
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const margin = isA3 ? 14 : 11;
     const examLabel = examType === 'PRE_MOCK' ? 'PRE-MOCK' : 'MOCK';
+    const levelCategory = isAdvanced
+      ? 'TVEE ADVANCED LEVEL (COMMERCIAL / STT)'
+      : 'TVEE INTERMEDIATE LEVEL (COMMERCIAL / STT)';
 
-    const subjectRowsHtml = subjectStats
-      .map(
-        (st) => `
-        <tr>
-          <td>${st.subject}${st.moduleType === 'SPECIALTY' ? ' <strong>[Specialty ★]</strong>' : st.moduleType === 'RELATED' ? ' [Related]' : ''}</td>
-          <td style="text-align:center;">${st.coeff}</td>
-          <td style="text-align:center;">${st.sat}</td>
-          <td style="text-align:center;">${st.passed}</td>
-          <td style="text-align:center;font-weight:bold;">${st.rate}%</td>
-        </tr>`
-      )
-      .join('');
+    // Official MINSEC / CGCEB Header Banner
+    doc.setFillColor(6, 78, 59); // Emerald-950
+    doc.rect(margin, 10, pageWidth - margin * 2, isA3 ? 24 : 22, 'F');
+    doc.setDrawColor(180, 83, 9); // Amber-700 accent line
+    doc.setLineWidth(0.8);
+    doc.line(margin, isA3 ? 34 : 32, pageWidth - margin, isA3 ? 34 : 32);
 
-    const tradeSectionsHtml = groupedByTrade
-      .map(([tradeName, tradeCandidates]) => {
-        const passedInTrade = tradeCandidates.filter((c) => c.isPassed);
-        const listToRender = passedInTrade.length > 0 ? passedInTrade : tradeCandidates;
-        const rowsHtml = listToRender
-          .map((stu, idx) => {
-            const subjectsFormatted =
-              stu.passedSubjects.length > 0
-                ? stu.passedSubjects
-                    .map((sub) => `<strong>(${sub.letter_grade})</strong> ${sub.subject_name}`)
-                    .join(', ')
-                : '<em>0 papers passed</em>';
-            return `
-            <tr>
-              <td style="text-align:center;">${idx + 1}</td>
-              <td style="font-weight:bold;">${stu.name}</td>
-              <td>${stu.studentClass}</td>
-              <td style="text-align:center;font-weight:bold;">${stu.numPassed} (${stu.specialtyPassed} Spec.)</td>
-              <td>${subjectsFormatted}</td>
-            </tr>`;
-          })
-          .join('');
+    doc.setTextColor(253, 230, 138); // Gold header
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 15 : 12.5);
+    doc.text(String(schoolDisplayName).toUpperCase(), pageWidth / 2, 17, { align: 'center' });
 
-        return `
-          <h3>SPECIALTY: ${tradeName.toUpperCase()} — PASSED IN SPECIALTY: ${passedInTrade.length} / ${tradeCandidates.length}</h3>
-          <table>
-            <thead>
-              <tr>
-                <th style="text-align:center;width:45px;">Rank</th>
-                <th>Candidate Name</th>
-                <th style="width:165px;">Class</th>
-                <th style="text-align:center;width:110px;">Papers Passed</th>
-                <th>Passed Subjects (Grade Before Subject)</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${rowsHtml}
-            </tbody>
-          </table>`;
-      })
-      .join('');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(isA3 ? 9 : 7.8);
+    doc.text(
+      `MINISTRY OF SECONDARY EDUCATION (MINSEC) — ${levelCategory} | SESSION: ${currentAcademicYear}`,
+      pageWidth / 2,
+      22.5,
+      { align: 'center' }
+    );
 
-    const printWindow = window.open('', '_blank', 'width=1024,height=768');
-    if (!printWindow) {
-      window.print();
-      return;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 11 : 9.2);
+    doc.text(
+      `${activeLevelTitle.toUpperCase()} — ${examLabel} RESULTS BROAD SHEET`,
+      pageWidth / 2,
+      28.5,
+      { align: 'center' }
+    );
+
+    // Center Statistics Summary Strip
+    let cursorY = isA3 ? 39 : 36.5;
+    doc.setFillColor(236, 253, 245);
+    doc.setDrawColor(167, 243, 208);
+    doc.rect(margin, cursorY, pageWidth - margin * 2, 10, 'FD');
+
+    doc.setTextColor(6, 78, 59);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 9.5 : 8.2);
+    const colSpan = (pageWidth - margin * 2) / 3;
+    doc.text(`CANDIDATES SAT: ${totalSat}`, margin + colSpan * 0.5, cursorY + 6.3, {
+      align: 'center'
+    });
+    doc.text(`PASSED SPECIALTY: ${totalPassed}`, margin + colSpan * 1.5, cursorY + 6.3, {
+      align: 'center'
+    });
+    doc.text(`OVERALL % PASSED: ${passPercentage}%`, margin + colSpan * 2.5, cursorY + 6.3, {
+      align: 'center'
+    });
+
+    cursorY += 14;
+
+    // 1. Subject Performance Summary Table
+    doc.setTextColor(6, 78, 59);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(isA3 ? 10 : 8.8);
+    doc.text('1. SUBJECT PERFORMANCE SUMMARY (% PASSED PER SUBJECT)', margin, cursorY);
+    cursorY += 2.5;
+
+    autoTable(doc, {
+      startY: cursorY,
+      margin: { left: margin, right: margin },
+      head: [['MINSEC Code', 'Subject Title & Module', 'Coeff', 'Sat', 'Passed', '% Passed']],
+      body:
+        subjectStats.length > 0
+          ? subjectStats.map((st) => [
+              st.minsecCode || '—',
+              `${st.subject}${
+                st.moduleType === 'SPECIALTY'
+                  ? ' [Core/Specialty]'
+                  : st.moduleType === 'RELATED'
+                  ? ' [Related]'
+                  : ' [Elective/Pool]'
+              }`,
+              st.coeff,
+              st.sat,
+              st.passed,
+              `${st.rate}%`
+            ])
+          : [['—', 'No allocated subjects found', '—', '0', '0', '0.00%']],
+      theme: 'grid',
+      styles: {
+        font: 'helvetica',
+        fontSize: isA3 ? 8.5 : 7.3,
+        cellPadding: isA3 ? 2.4 : 1.8,
+        lineColor: [214, 211, 209],
+        lineWidth: 0.2,
+        textColor: [28, 25, 23]
+      },
+      headStyles: {
+        fillColor: [6, 78, 59],
+        textColor: [253, 230, 138],
+        fontStyle: 'bold'
+      },
+      columnStyles: {
+        0: { halign: 'center', cellWidth: isA3 ? 28 : 21 },
+        2: { halign: 'center', cellWidth: isA3 ? 18 : 13 },
+        3: { halign: 'center', cellWidth: isA3 ? 18 : 13 },
+        4: { halign: 'center', cellWidth: isA3 ? 20 : 15 },
+        5: { halign: 'center', fontStyle: 'bold', cellWidth: isA3 ? 26 : 19 }
+      }
+    });
+
+    cursorY = doc.lastAutoTable.finalY + 7;
+
+    // 2. Specialty-by-Specialty CGCEB / MINSEC Results Sections
+    groupedByTrade.forEach(([tradeName, tradeCandidates]) => {
+      const badge = resolveMinsecSpecialtyBadge(tradeName);
+      const passedInTrade = tradeCandidates.filter((c) => c.isPassed);
+      const singleSubjectInTrade = tradeCandidates.filter(
+        (c) => !c.isPassed && c.numPassed > 0
+      );
+      const tradeRate =
+        tradeCandidates.length > 0
+          ? ((passedInTrade.length / tradeCandidates.length) * 100).toFixed(2)
+          : '0.00';
+
+      if (cursorY > pageHeight - 36) {
+        doc.addPage();
+        cursorY = 14;
+      }
+
+      doc.setFillColor(254, 243, 199);
+      doc.setDrawColor(180, 83, 9);
+      doc.rect(margin, cursorY, pageWidth - margin * 2, 7.5, 'FD');
+      doc.setTextColor(6, 78, 59);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(isA3 ? 9.5 : 8.2);
+      doc.text(
+        `SPECIALTY: ${tradeName.toUpperCase()} [${badge.code}] — SAT: ${tradeCandidates.length} | PASSED SPECIALTY: ${passedInTrade.length} (${tradeRate}%) | SINGLE SUBJECTS: ${singleSubjectInTrade.length}`,
+        margin + 2.5,
+        cursorY + 5.1
+      );
+      cursorY += 9;
+
+      const buildRows = (list, statusFallback) =>
+        list.map((stu, idx) => {
+          const formattedSubjects =
+            stu.passedSubjects.length > 0
+              ? stu.passedSubjects
+                  .map(
+                    (sub) =>
+                      `(${sub.letter_grade}) ${sub.subject_name}${
+                        sub.moduleType === 'SPECIALTY' ? ' [Core]' : ''
+                      }`
+                  )
+                  .join(', ')
+              : '0 papers passed';
+
+          return [
+            idx + 1,
+            stu.matriculeDisplay ? `${stu.name} (${stu.matriculeDisplay})` : stu.name,
+            stu.studentClass,
+            `${stu.numPassed} (${stu.specialtyPassed}C/${stu.relatedPassed}R)`,
+            formattedSubjects,
+            stu.isPassed
+              ? 'PASSED SPECIALTY'
+              : stu.numPassed > 0
+              ? `SINGLE SUBJ (${stu.numPassed})`
+              : statusFallback
+          ];
+        });
+
+      const bodyRows = [
+        ...buildRows(passedInTrade, 'PASSED SPECIALTY'),
+        ...buildRows(
+          tradeCandidates.filter((c) => !c.isPassed),
+          'FAILED'
+        )
+      ];
+
+      autoTable(doc, {
+        startY: cursorY,
+        margin: { left: margin, right: margin },
+        head: [
+          [
+            'Merit',
+            'Candidate Name',
+            'Class',
+            'Papers',
+            'Passed Subjects (Grade Before Subject)',
+            'MINSEC Verdict'
+          ]
+        ],
+        body: bodyRows,
+        theme: 'grid',
+        styles: {
+          font: 'helvetica',
+          fontSize: isA3 ? 8.2 : 7.0,
+          cellPadding: isA3 ? 2.2 : 1.7,
+          lineColor: [214, 211, 209],
+          lineWidth: 0.2,
+          textColor: [28, 25, 23],
+          overflow: 'linebreak'
+        },
+        headStyles: {
+          fillColor: [209, 250, 229],
+          textColor: [6, 78, 59],
+          fontStyle: 'bold'
+        },
+        columnStyles: {
+          0: { halign: 'center', cellWidth: isA3 ? 15 : 11 },
+          1: { fontStyle: 'bold', cellWidth: isA3 ? 62 : 42 },
+          2: { cellWidth: isA3 ? 42 : 28 },
+          3: { halign: 'center', fontStyle: 'bold', cellWidth: isA3 ? 26 : 19 },
+          5: { halign: 'center', fontStyle: 'bold', cellWidth: isA3 ? 38 : 26 }
+        },
+        didParseCell: (hookData) => {
+          if (hookData.section === 'body' && hookData.column.index === 5) {
+            const val = String(hookData.cell.raw || '');
+            if (val === 'PASSED SPECIALTY') {
+              hookData.cell.styles.textColor = [6, 95, 70];
+              hookData.cell.styles.fillColor = [236, 253, 245];
+            } else if (val.startsWith('SINGLE SUBJ')) {
+              hookData.cell.styles.textColor = [146, 64, 14];
+              hookData.cell.styles.fillColor = [254, 252, 232];
+            } else {
+              hookData.cell.styles.textColor = [159, 18, 57];
+            }
+          }
+        }
+      });
+
+      cursorY = doc.lastAutoTable.finalY + 6;
+    });
+
+    // Footer Page Numbers & Grading Scale Legend
+    const totalPages = doc.internal.getNumberOfPages();
+    const gradingLegend = isAdvanced
+      ? 'MINSEC TVEE Advanced Scale: A(80-100) B(70-79.9) C(60-69.9) D(50-59.9) E(45-49.9) [Pass] | O(35-44.9) F(0-34.9) | Condition: >=4 Papers (>=2 Core + >=2 Rel)'
+      : 'MINSEC TVEE Intermediate Scale: A(80-100) B(70-79.9) C(50-69.9) [Pass] | D(40-49.9) E(30-39.9) U(0-29.9) | Condition: >=5 Papers (>=2 Core + >=1 Rel)';
+
+    for (let p = 1; p <= totalPages; p += 1) {
+      doc.setPage(p);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(isA3 ? 7.5 : 6.4);
+      doc.setTextColor(120, 113, 108);
+      doc.text(gradingLegend, margin, pageHeight - 5.5);
+      doc.text(`Page ${p} of ${totalPages}`, pageWidth - margin, pageHeight - 5.5, {
+        align: 'right'
+      });
     }
 
-    printWindow.document.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>${schoolDisplayName} - ${activeLevelTitle} ${examLabel} RESULTS</title>
-          <style>
-            body { font-family: Georgia, 'Times New Roman', serif; color: #1c1917; padding: 24px; font-size: 12px; background: #fff; }
-            .header { text-align: center; border-bottom: 3px double #064e3b; padding-bottom: 12px; margin-bottom: 16px; }
-            .school-name { font-size: 22px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px; color: #064e3b; }
-            .sub-header { font-size: 11px; font-family: Arial, sans-serif; margin-top: 4px; color: #44403c; }
-            .result-title { font-size: 15px; font-weight: 700; margin-top: 8px; text-transform: uppercase; color: #92400e; }
-            .stats-bar { display: flex; justify-content: space-around; background: #ecfdf5; border: 1px solid #a7f3d0; padding: 10px; margin-bottom: 18px; font-family: Arial, sans-serif; font-size: 13px; }
-            h3 { font-family: Arial, sans-serif; font-size: 12px; text-transform: uppercase; margin: 18px 0 8px; border-left: 4px solid #b45309; padding-left: 8px; color: #064e3b; }
-            table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-family: Arial, sans-serif; }
-            th, td { border: 1px solid #d6d3d1; padding: 6px 8px; text-align: left; }
-            th { background: #d1fae5; font-weight: 700; font-size: 11px; text-transform: uppercase; color: #064e3b; }
-            @media print { body { padding: 10px; } }
-          </style>
-        </head>
-        <body>
-          <div class="header">
-            <div class="school-name">${schoolDisplayName}</div>
-            <div class="sub-header">MINISTRY OF SECONDARY EDUCATION (MINSEC) — TECHNICAL &amp; VOCATIONAL EDUCATION (COMMERCIAL / STT) | ACADEMIC YEAR: ${currentAcademicYear}</div>
-            <div class="result-title">${activeLevelTitle.toUpperCase()} — ${examLabel} BROAD SHEET</div>
-          </div>
-
-          <div class="stats-bar">
-            <div><strong>TOTAL SAT:</strong> ${totalSat}</div>
-            <div><strong>PASSED SPECIALTY:</strong> ${totalPassed}</div>
-            <div><strong>OVERALL PERCENTAGE PASSED:</strong> ${passPercentage}%</div>
-          </div>
-
-          <h3>Subject Performance Summary (% Passed Per Subject)</h3>
-          <table>
-            <thead>
-              <tr>
-                <th>Subject</th>
-                <th style="text-align:center;">Coeff</th>
-                <th style="text-align:center;">Candidates Sat</th>
-                <th style="text-align:center;">Candidates Passed</th>
-                <th style="text-align:center;">Percentage Passed (%)</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${subjectRowsHtml || '<tr><td colspan="5" style="text-align:center;">No allocated subjects found</td></tr>'}
-            </tbody>
-          </table>
-
-          ${tradeSectionsHtml || '<p>No candidates available.</p>'}
-          <script>
-            window.onload = function() { window.print(); };
-          </script>
-        </body>
-      </html>
-    `);
-    printWindow.document.close();
+    const safeSchool = String(schoolDisplayName || 'School')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const safeLevel = String(activeLevelOption?.value || 'Commercial')
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    doc.save(
+      `${safeSchool}_${safeLevel}_${examLabel}_${pdfPaperSize.toUpperCase()}_MINSEC_Results.pdf`
+    );
   }, [
+    pdfPaperSize,
     examType,
-    activeLevelTitle,
-    subjectStats,
-    groupedByTrade,
+    isAdvanced,
     schoolDisplayName,
     currentAcademicYear,
+    activeLevelTitle,
     totalSat,
     totalPassed,
-    passPercentage
+    passPercentage,
+    subjectStats,
+    groupedByTrade,
+    activeLevelOption
   ]);
 
   const pillGroupClass =
@@ -1791,10 +2362,10 @@ export default function CommercialMock({
             <strong className="text-stone-950">{currentAcademicYear}</strong> | Candidates:{' '}
             <strong className="text-emerald-900">{rankedCandidates.length}</strong>
             <span className="ml-2 text-amber-800 font-medium">
-              • TVEE Rule:{' '}
+              • MINSEC TVEE Rule:{' '}
               {isAdvanced
-                ? '≥ 4 papers (incl. ≥ 2 Specialty & ≥ 2 Related)'
-                : '≥ 5 papers (incl. ≥ 2 Specialty & ≥ 1 Related)'}
+                ? 'Pass A–E (45–100) | ≥ 4 papers (incl. ≥ 2 Core/Specialty & ≥ 2 Related)'
+                : 'Pass A–C (50–100) | ≥ 5 papers (incl. ≥ 2 Core/Specialty & ≥ 1 Related)'}
             </span>
           </p>
         </div>
@@ -1816,7 +2387,7 @@ export default function CommercialMock({
           <strong className="text-emerald-950">Commercial Ledger Sync:</strong>{' '}
           {!isOnline ? (
             <span className="text-amber-800 font-semibold">
-              Offline mode active. Enter or revise scores freely — everything is saved locally and syncs automatically once internet returns.
+              Offline mode active. Enter or revise scores freely — everything is saved locally in IndexedDB and syncs automatically once internet returns.
             </span>
           ) : lastSaveError ? (
             <span className="text-rose-700 font-semibold">
@@ -1824,7 +2395,7 @@ export default function CommercialMock({
             </span>
           ) : (
             <span className="text-emerald-800 font-semibold">
-              Connected — scores auto-save to Supabase and stay cached locally on your device.
+              Connected — teacher &amp; admin scores auto-sync with Supabase and resume where you left off.
             </span>
           )}
         </div>
@@ -1837,7 +2408,7 @@ export default function CommercialMock({
         </button>
       </div>
 
-      {/* KPI Cards & MINSEC Broad Sheet Controls */}
+      {/* KPI Cards & One-Click Vector PDF Controls (A4 / A3 Ready) */}
       <div className="mt-4 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
         <div className="lg:col-span-7 grid grid-cols-3 gap-3">
           <div className="bg-white border border-stone-200 rounded-xl p-3 shadow-2xs">
@@ -1860,7 +2431,7 @@ export default function CommercialMock({
           </div>
         </div>
 
-        <div className="lg:col-span-5 flex flex-wrap lg:justify-end items-center gap-2.5">
+        <div className="lg:col-span-5 flex flex-wrap lg:justify-end items-center gap-2">
           <button
             type="button"
             onClick={() => setShowMinsecPreview(true)}
@@ -1868,6 +2439,34 @@ export default function CommercialMock({
           >
             👁️ Preview Broad Sheet
           </button>
+
+          <div className="inline-flex items-center bg-white border border-stone-300 rounded-full p-0.5 shadow-2xs">
+            <button
+              type="button"
+              onClick={() => setPdfPaperSize('a4')}
+              className={`px-2.5 py-1.5 text-[11px] font-bold rounded-full transition cursor-pointer ${
+                pdfPaperSize === 'a4'
+                  ? 'bg-amber-700 text-white'
+                  : 'text-stone-600 hover:text-stone-950'
+              }`}
+              title="Format downloaded PDF for A4 paper"
+            >
+              A4
+            </button>
+            <button
+              type="button"
+              onClick={() => setPdfPaperSize('a3')}
+              className={`px-2.5 py-1.5 text-[11px] font-bold rounded-full transition cursor-pointer ${
+                pdfPaperSize === 'a3'
+                  ? 'bg-amber-700 text-white'
+                  : 'text-stone-600 hover:text-stone-950'
+              }`}
+              title="Format downloaded PDF for A3 broadsheet paper"
+            >
+              A3
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={handleOneClickDownloadPdf}
@@ -1935,11 +2534,14 @@ export default function CommercialMock({
             className="bg-white hover:bg-stone-50 border border-stone-300 text-xs font-semibold text-stone-800 rounded-full px-4 py-2 shadow-2xs transition-colors focus:outline-none focus:border-emerald-700 cursor-pointer"
           >
             <option value="ALL">All Commercial Specialties ({availableTrades.length})</option>
-            {availableTrades.map((trade) => (
-              <option key={trade} value={trade}>
-                {trade}
-              </option>
-            ))}
+            {availableTrades.map((trade) => {
+              const badge = resolveMinsecSpecialtyBadge(trade);
+              return (
+                <option key={trade} value={trade}>
+                  {trade} — {badge.code}
+                </option>
+              );
+            })}
           </select>
         </div>
       </div>
@@ -2000,125 +2602,186 @@ export default function CommercialMock({
         </div>
       </div>
 
-      {/* Main Content View */}
+      {/* Main Content View: Official CGCEB / MINSEC Per-Specialty Publication Sections */}
       {viewMode === 'compiled' ? (
-        <div className="mt-4 max-h-[68vh] overflow-auto scroll-smooth rounded-xl border border-stone-200 bg-white shadow-2xs">
-          <table className="w-full text-left border-collapse text-sm">
-            <thead>
-              <tr className="bg-emerald-950 text-amber-100 text-xs">
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3 w-12 text-center">Pin</th>
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3">Rank</th>
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3">Candidate Name</th>
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3">Class &amp; Specialty</th>
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3 text-center">Papers Passed</th>
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3">
-                  Passed Subjects (Grade Before Subject • ★ = Specialty)
-                </th>
-                <th className="sticky top-0 z-20 bg-emerald-950 p-3">Specialty Verdict</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rankedCandidates.length > 0 ? (
-                rankedCandidates.map((student, idx) => {
-                  const isHighlighted = highlightedIds.includes(student.id);
-                  return (
-                    <tr
-                      key={student.id}
-                      onClick={() => toggleHighlightStudent(student.id)}
-                      className={`border-b border-stone-200 cursor-pointer transition-colors duration-150 ${
-                        isHighlighted
-                          ? 'bg-amber-50/90 hover:bg-amber-100/70 border-l-4 border-l-amber-600'
-                          : 'hover:bg-stone-50'
-                      }`}
-                    >
-                      <td className="p-3 text-center">
-                        <input
-                          type="checkbox"
-                          checked={isHighlighted}
-                          onChange={() => {}}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggleHighlightStudent(student.id);
-                          }}
-                          aria-label={`Highlight ${student.name}`}
-                          className="accent-emerald-800 cursor-pointer rounded"
-                        />
-                      </td>
-                      <td className="p-3 text-stone-500 font-mono font-semibold">{idx + 1}</td>
-                      <td className="p-3 font-bold text-stone-900">
-                        {student.name}
-                        {isHighlighted && (
-                          <span className="ml-2 px-2 py-0.5 text-[10px] font-bold bg-amber-700 text-white rounded-full">
-                            PINNED
-                          </span>
-                        )}
-                      </td>
-                      <td className="p-3 text-xs text-stone-600">
-                        <div className="font-semibold text-stone-800">{student.studentClass}</div>
-                        <div className="text-[11px] text-amber-900 font-medium">
-                          {student.studentTrade}
-                        </div>
-                      </td>
-                      <td className="p-3 text-center">
-                        <div className="font-extrabold text-emerald-900">
-                          {student.numPassed} {student.numPassed === 1 ? 'Paper' : 'Papers'}
-                        </div>
-                        <div className="text-[11px] text-stone-500">
-                          {student.specialtyPassed} Spec. • {student.relatedPassed} Rel.
-                        </div>
-                      </td>
-                      <td className="p-3">
-                        <div className="flex flex-wrap gap-1.5">
-                          {student.passedSubjects.length > 0 ? (
-                            student.passedSubjects.map((sub) => (
+        <div
+          ref={compiledScrollRef}
+          onScroll={(e) =>
+            persistReadingSession({ compiledTop: e.currentTarget.scrollTop })
+          }
+          className="mt-4 max-h-[70vh] overflow-auto scroll-smooth space-y-5 pr-1"
+        >
+          {groupedByTrade.length > 0 ? (
+            groupedByTrade.map(([tradeName, tradeCandidates]) => {
+              const badge = resolveMinsecSpecialtyBadge(tradeName);
+              const passedInTrade = tradeCandidates.filter((c) => c.isPassed);
+              const singleSubjInTrade = tradeCandidates.filter(
+                (c) => !c.isPassed && c.numPassed > 0
+              );
+              const tradeRate =
+                tradeCandidates.length > 0
+                  ? ((passedInTrade.length / tradeCandidates.length) * 100).toFixed(2)
+                  : '0.00';
+
+              return (
+                <div
+                  key={tradeName}
+                  className="rounded-xl border border-emerald-900/20 bg-white shadow-2xs overflow-hidden"
+                >
+                  {/* Official MINSEC Specialty Header Bar */}
+                  <div className="bg-emerald-950 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 border-b-2 border-amber-600">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="px-2.5 py-0.5 text-[11px] font-mono font-extrabold bg-amber-400 text-emerald-950 rounded-md">
+                        {badge.code}
+                      </span>
+                      <h3 className="text-sm font-extrabold uppercase tracking-wide text-amber-100">
+                        SPECIALTY: {tradeName}
+                      </h3>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
+                      <span className="text-emerald-200">
+                        Sat: <strong className="text-white">{tradeCandidates.length}</strong>
+                      </span>
+                      <span className="text-emerald-200">
+                        Passed Specialty:{' '}
+                        <strong className="text-amber-300">{passedInTrade.length}</strong>
+                      </span>
+                      <span className="text-emerald-200">
+                        Single Subj:{' '}
+                        <strong className="text-white">{singleSubjInTrade.length}</strong>
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full bg-emerald-900 border border-emerald-700 font-bold text-amber-200">
+                        {tradeRate}% Passed
+                      </span>
+                    </div>
+                  </div>
+
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead>
+                      <tr className="bg-emerald-900/10 text-emerald-950 text-xs border-b border-stone-200">
+                        <th className="p-3 w-12 text-center">Pin</th>
+                        <th className="p-3 w-16">Merit</th>
+                        <th className="p-3">Candidate Name</th>
+                        <th className="p-3">Class</th>
+                        <th className="p-3 text-center">Papers Passed</th>
+                        <th className="p-3">
+                          Passed Subjects (Grade Before Subject • ★ = Core/Specialty)
+                        </th>
+                        <th className="p-3">MINSEC Verdict</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {tradeCandidates.map((student, idx) => {
+                        const isHighlighted = highlightedIds.includes(student.id);
+                        return (
+                          <tr
+                            key={student.id}
+                            onClick={() => toggleHighlightStudent(student.id)}
+                            className={`border-b border-stone-200 cursor-pointer transition-colors duration-150 ${
+                              isHighlighted
+                                ? 'bg-amber-50/90 hover:bg-amber-100/70 border-l-4 border-l-amber-600'
+                                : 'hover:bg-stone-50'
+                            }`}
+                          >
+                            <td className="p-3 text-center">
+                              <input
+                                type="checkbox"
+                                checked={isHighlighted}
+                                onChange={() => {}}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleHighlightStudent(student.id);
+                                }}
+                                aria-label={`Highlight ${student.name}`}
+                                className="accent-emerald-800 cursor-pointer rounded"
+                              />
+                            </td>
+                            <td className="p-3 text-stone-600 font-mono font-bold">{idx + 1}</td>
+                            <td className="p-3 font-bold text-stone-900">
+                              <div>
+                                {student.name}
+                                {isHighlighted && (
+                                  <span className="ml-2 px-2 py-0.5 text-[10px] font-bold bg-amber-700 text-white rounded-full">
+                                    PINNED
+                                  </span>
+                                )}
+                              </div>
+                              {student.matriculeDisplay && (
+                                <div className="text-[10px] font-mono text-stone-400">
+                                  {student.matriculeDisplay}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-3 text-xs font-semibold text-stone-700">
+                              {student.studentClass}
+                            </td>
+                            <td className="p-3 text-center">
+                              <div className="font-extrabold text-emerald-900">
+                                {student.numPassed} {student.numPassed === 1 ? 'Paper' : 'Papers'}
+                              </div>
+                              <div className="text-[11px] text-stone-500">
+                                {student.specialtyPassed} Core • {student.relatedPassed} Rel.
+                              </div>
+                            </td>
+                            <td className="p-3">
+                              <div className="flex flex-wrap gap-1.5">
+                                {student.passedSubjects.length > 0 ? (
+                                  student.passedSubjects.map((sub) => (
+                                    <span
+                                      key={sub.subject_name}
+                                      className={`px-2 py-0.5 text-xs rounded-md border ${
+                                        sub.moduleType === 'SPECIALTY'
+                                          ? 'bg-amber-50 text-amber-950 border-amber-300 font-medium'
+                                          : sub.moduleType === 'RELATED'
+                                          ? 'bg-emerald-50 text-emerald-950 border-emerald-300'
+                                          : 'bg-stone-100 text-stone-700 border-stone-300'
+                                      }`}
+                                    >
+                                      <strong>({sub.letter_grade})</strong> {sub.subject_name}
+                                      {sub.moduleType === 'SPECIALTY' ? ' ★' : ''}
+                                    </span>
+                                  ))
+                                ) : student.recordedCount > 0 ? (
+                                  <span className="text-xs text-amber-700 italic">
+                                    0 papers passed ({student.recordedCount} below MINSEC pass grade)
+                                  </span>
+                                ) : (
+                                  <span className="text-xs text-stone-400 italic">
+                                    0 papers passed yet
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="p-3">
                               <span
-                                key={sub.subject_name}
-                                className={`px-2 py-0.5 text-xs rounded-md border ${
-                                  sub.moduleType === 'SPECIALTY'
-                                    ? 'bg-amber-50 text-amber-950 border-amber-300 font-medium'
-                                    : sub.moduleType === 'RELATED'
-                                    ? 'bg-emerald-50 text-emerald-950 border-emerald-300'
-                                    : 'bg-stone-100 text-stone-700 border-stone-300'
+                                className={`px-2.5 py-1 text-xs font-bold rounded-full whitespace-nowrap ${
+                                  student.verdictCategory === 'PASSED_SPECIALTY'
+                                    ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                    : student.verdictCategory === 'SINGLE_SUBJECTS'
+                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                    : 'bg-rose-100 text-rose-800 border border-rose-200'
                                 }`}
                               >
-                                <strong>({sub.letter_grade})</strong> {sub.subject_name}
-                                {sub.moduleType === 'SPECIALTY' ? ' ★' : ''}
+                                {student.verdictCategory === 'PASSED_SPECIALTY'
+                                  ? 'PASSED SPECIALTY'
+                                  : student.verdictCategory === 'SINGLE_SUBJECTS'
+                                  ? `SINGLE SUBJECTS (${student.numPassed})`
+                                  : 'FAILED'}
                               </span>
-                            ))
-                          ) : student.recordedCount > 0 ? (
-                            <span className="text-xs text-amber-700 italic">
-                              0 papers passed ({student.recordedCount} below pass mark)
-                            </span>
-                          ) : (
-                            <span className="text-xs text-stone-400 italic">
-                              0 papers passed yet
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="p-3">
-                        <span
-                          className={`px-2.5 py-1 text-xs font-bold rounded-full ${
-                            student.isPassed
-                              ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                              : 'bg-rose-100 text-rose-800 border border-rose-200'
-                          }`}
-                        >
-                          {student.isPassed ? 'PASSED SPECIALTY' : 'FAILED'}
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })
-              ) : (
-                <tr>
-                  <td colSpan={7} className="p-8 text-center text-stone-500 text-xs">
-                    No commercial candidates found for {schoolDisplayName} in {activeLevelTitle}.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })
+          ) : (
+            <div className="p-8 text-center text-stone-500 text-xs bg-white rounded-xl border border-stone-200">
+              No commercial candidates found for {schoolDisplayName} in {activeLevelTitle}.
+            </div>
+          )}
         </div>
       ) : (
         /* EXECUTIVE MARK ENTRY GRID WITH 2D STICKY HEADERS */
@@ -2139,6 +2802,12 @@ export default function CommercialMock({
             <div
               ref={gridScrollRef}
               onWheel={handleTableWheel}
+              onScroll={(e) =>
+                persistReadingSession({
+                  gridTop: e.currentTarget.scrollTop,
+                  gridLeft: e.currentTarget.scrollLeft
+                })
+              }
               className="w-full max-h-[68vh] overflow-auto scroll-smooth rounded-xl border border-stone-300 bg-white shadow-2xs"
             >
               <table className="min-w-max w-full text-left border-collapse text-sm">
@@ -2159,23 +2828,24 @@ export default function CommercialMock({
                     {allocatedSubjects.map((subj) => (
                       <th
                         key={subj.id}
-                        className="sticky top-0 z-20 bg-emerald-950 p-2.5 border-r border-b border-emerald-800 text-center min-w-[145px]"
+                        className="sticky top-0 z-20 bg-emerald-950 p-2.5 border-r border-b border-emerald-800 text-center min-w-[150px]"
                       >
                         <div className="leading-tight font-semibold text-white">
                           {subj.name}
                           {subj.moduleType === 'SPECIALTY' && (
-                            <span title="Specialty Subject" className="ml-1 text-amber-300">
+                            <span title="Core / Specialty Subject" className="ml-1 text-amber-300">
                               ★
                             </span>
                           )}
                         </div>
                         <div className="text-[10px] text-emerald-200 font-normal mt-0.5">
-                          Coeff {subj.coeff} •{' '}
+                          <span className="font-mono text-amber-200">{subj.code}</span> • Coeff{' '}
+                          {subj.coeff} •{' '}
                           {subj.moduleType === 'SPECIALTY'
-                            ? 'Specialty'
+                            ? 'Core/Spec'
                             : subj.moduleType === 'RELATED'
                             ? 'Related'
-                            : 'General'}
+                            : 'Elective/Pool'}
                         </div>
                       </th>
                     ))}
@@ -2188,6 +2858,8 @@ export default function CommercialMock({
                       const rowBg = isHighlighted
                         ? 'bg-amber-50'
                         : 'bg-white group-hover:bg-stone-50';
+                      const stuTrade = normalizeTrade(student.trades_series || student.series);
+                      const specBadge = resolveMinsecSpecialtyBadge(stuTrade);
 
                       return (
                         <tr
@@ -2234,7 +2906,10 @@ export default function CommercialMock({
                               {student.classLevel || student.class_name || '—'}
                             </div>
                             <div className="text-[11px] text-amber-900 font-medium">
-                              {student.trades_series || student.series || '—'}
+                              {stuTrade || '—'}{' '}
+                              <span className="font-mono text-[10px] text-emerald-800">
+                                [{specBadge.code}]
+                              </span>
                             </div>
                           </td>
                           {allocatedSubjects.map((subj) => {
@@ -2270,7 +2945,9 @@ export default function CommercialMock({
                               : '';
 
                             const hasAnyMark = displayVal !== '';
-                            const liveGrade = hasSavedMark ? record?.letter_grade || '' : '';
+                            const liveGrade = hasSavedMark
+                              ? resolveCommercialGrade(Number(record.mark_100), isAdvanced)
+                              : '';
 
                             return (
                               <td
@@ -2343,7 +3020,7 @@ export default function CommercialMock({
       {showMinsecPreview && (
         <div className="fixed inset-0 z-50 bg-stone-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white text-stone-900 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[90vh] overflow-y-auto p-8 border-2 border-emerald-900/20">
-            <div className="flex items-center justify-between border-b-2 border-emerald-950 pb-4 mb-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-emerald-950 pb-4 mb-5">
               <div>
                 <h2 className="text-xl font-extrabold uppercase tracking-wide text-emerald-950">
                   {schoolDisplayName}
@@ -2357,12 +3034,36 @@ export default function CommercialMock({
                 </p>
               </div>
               <div className="flex items-center gap-2">
+                <div className="inline-flex items-center bg-stone-100 border border-stone-300 rounded-full p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setPdfPaperSize('a4')}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-full cursor-pointer ${
+                      pdfPaperSize === 'a4'
+                        ? 'bg-amber-700 text-white'
+                        : 'text-stone-600 hover:text-stone-950'
+                    }`}
+                  >
+                    A4
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPdfPaperSize('a3')}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-full cursor-pointer ${
+                      pdfPaperSize === 'a3'
+                        ? 'bg-amber-700 text-white'
+                        : 'text-stone-600 hover:text-stone-950'
+                    }`}
+                  >
+                    A3
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={handleOneClickDownloadPdf}
                   className="px-4 py-2 bg-emerald-900 hover:bg-emerald-800 text-amber-200 text-xs font-bold rounded-full shadow transition-all duration-200 active:scale-[0.97] cursor-pointer"
                 >
-                  📄 Download / Print PDF
+                  📄 Download {pdfPaperSize.toUpperCase()} PDF
                 </button>
                 <button
                   type="button"
@@ -2395,6 +3096,7 @@ export default function CommercialMock({
             <table className="w-full border-collapse border border-stone-300 text-xs mb-6">
               <thead>
                 <tr className="bg-emerald-100 text-emerald-950">
+                  <th className="border border-stone-300 p-2 text-center w-24">MINSEC Code</th>
                   <th className="border border-stone-300 p-2 text-left">Subject</th>
                   <th className="border border-stone-300 p-2 text-center">Coeff</th>
                   <th className="border border-stone-300 p-2 text-center">Sat</th>
@@ -2406,11 +3108,14 @@ export default function CommercialMock({
                 {subjectStats.length > 0 ? (
                   subjectStats.map((st) => (
                     <tr key={st.subject}>
+                      <td className="border border-stone-300 p-2 text-center font-mono font-semibold text-emerald-900">
+                        {st.minsecCode}
+                      </td>
                       <td className="border border-stone-300 p-2 font-medium">
                         {st.subject}
                         {st.moduleType === 'SPECIALTY' && (
                           <span className="ml-1.5 text-[10px] font-bold text-amber-800">
-                            [Specialty ★]
+                            [Core/Specialty ★]
                           </span>
                         )}
                       </td>
@@ -2425,7 +3130,7 @@ export default function CommercialMock({
                 ) : (
                   <tr>
                     <td
-                      colSpan={5}
+                      colSpan={6}
                       className="border border-stone-300 p-4 text-center text-stone-500"
                     >
                       No allocated subjects found.
@@ -2436,19 +3141,25 @@ export default function CommercialMock({
             </table>
 
             {groupedByTrade.map(([tradeName, tradeCandidates]) => {
+              const badge = resolveMinsecSpecialtyBadge(tradeName);
               const passedInTrade = tradeCandidates.filter((c) => c.isPassed);
-              const listToRender =
-                passedInTrade.length > 0 ? passedInTrade : tradeCandidates;
+              const singleSubjectInTrade = tradeCandidates.filter(
+                (c) => !c.isPassed && c.numPassed > 0
+              );
+              const failedZeroInTrade = tradeCandidates.filter(
+                (c) => !c.isPassed && c.numPassed === 0
+              );
+
               return (
                 <div key={tradeName} className="mb-6">
                   <h3 className="text-xs font-extrabold uppercase tracking-wider text-emerald-950 border-l-4 border-emerald-800 pl-2 mb-2">
-                    SPECIALTY: {tradeName} — PASSED IN SPECIALTY: {passedInTrade.length} /{' '}
-                    {tradeCandidates.length}
+                    SPECIALTY: {tradeName} [{badge.code}] — PASSED IN SPECIALTY:{' '}
+                    {passedInTrade.length} / {tradeCandidates.length}
                   </h3>
                   <table className="w-full border-collapse border border-stone-300 text-xs">
                     <thead>
                       <tr className="bg-emerald-100 text-emerald-950">
-                        <th className="border border-stone-300 p-2 text-center w-12">Rank</th>
+                        <th className="border border-stone-300 p-2 text-center w-12">Merit</th>
                         <th className="border border-stone-300 p-2 text-left">Candidate Name</th>
                         <th className="border border-stone-300 p-2 text-left">Class</th>
                         <th className="border border-stone-300 p-2 text-center w-28">
@@ -2457,35 +3168,45 @@ export default function CommercialMock({
                         <th className="border border-stone-300 p-2 text-left">
                           Passed Subjects (Grade Before Subject)
                         </th>
+                        <th className="border border-stone-300 p-2 text-center w-32">Verdict</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {listToRender.map((stu, idx) => (
-                        <tr key={stu.id}>
-                          <td className="border border-stone-300 p-2 text-center font-mono">
-                            {idx + 1}
-                          </td>
-                          <td className="border border-stone-300 p-2 font-bold">{stu.name}</td>
-                          <td className="border border-stone-300 p-2">{stu.studentClass}</td>
-                          <td className="border border-stone-300 p-2 text-center font-bold">
-                            {stu.numPassed} ({stu.specialtyPassed} Spec.)
-                          </td>
-                          <td className="border border-stone-300 p-2">
-                            {stu.passedSubjects.length > 0 ? (
-                              stu.passedSubjects.map((sub, i) => (
-                                <span key={sub.subject_name}>
-                                  <strong>({sub.letter_grade})</strong> {sub.subject_name}
-                                  {i < stu.passedSubjects.length - 1 ? ', ' : ''}
+                      {[...passedInTrade, ...singleSubjectInTrade, ...failedZeroInTrade].map(
+                        (stu, idx) => (
+                          <tr key={stu.id}>
+                            <td className="border border-stone-300 p-2 text-center font-mono">
+                              {idx + 1}
+                            </td>
+                            <td className="border border-stone-300 p-2 font-bold">{stu.name}</td>
+                            <td className="border border-stone-300 p-2">{stu.studentClass}</td>
+                            <td className="border border-stone-300 p-2 text-center font-bold">
+                              {stu.numPassed} ({stu.specialtyPassed} Core)
+                            </td>
+                            <td className="border border-stone-300 p-2">
+                              {stu.passedSubjects.length > 0 ? (
+                                stu.passedSubjects.map((sub, i) => (
+                                  <span key={sub.subject_name}>
+                                    <strong>({sub.letter_grade})</strong> {sub.subject_name}
+                                    {i < stu.passedSubjects.length - 1 ? ', ' : ''}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="italic text-stone-400">
+                                  No paper passed yet
                                 </span>
-                              ))
-                            ) : (
-                              <span className="italic text-stone-400">
-                                No paper passed yet
-                              </span>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
+                              )}
+                            </td>
+                            <td className="border border-stone-300 p-2 text-center font-bold">
+                              {stu.verdictCategory === 'PASSED_SPECIALTY'
+                                ? 'PASSED SPECIALTY'
+                                : stu.verdictCategory === 'SINGLE_SUBJECTS'
+                                ? `SINGLE SUBJ (${stu.numPassed})`
+                                : 'FAILED'}
+                            </td>
+                          </tr>
+                        )
+                      )}
                     </tbody>
                   </table>
                 </div>
