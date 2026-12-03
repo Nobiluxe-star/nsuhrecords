@@ -17,6 +17,9 @@ import {
   INDUSTRIAL_TRADE_SERIES
 } from '../page';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isValidUuid = (val) => typeof val === 'string' && UUID_REGEX.test(val.trim());
+
 export default function TeacherAssignment({
   teacherToEdit,
   isEditing, 
@@ -38,8 +41,22 @@ const {
   const [isMarkEntryAuthorized, setIsMarkEntryAuthorized] = useState(true);
   const [isTogglingLock, setIsTogglingLock] = useState(false);
 
+  const resolveSchoolUuid = () => {
+    const candidates = [
+      activeSchool?.id,
+      activeSchool?.school_id,
+      typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null,
+      typeof window !== 'undefined' ? localStorage.getItem('activeSchoolId') : null,
+      typeof window !== 'undefined' ? localStorage.getItem('school_id') : null
+    ];
+    for (const c of candidates) {
+      if (isValidUuid(c)) return c.trim();
+    }
+    return activeSchool?.school_id || activeSchool?.id || (typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null);
+  };
+
  useEffect(() => {
-    const activeSchoolId = activeSchool?.id || activeSchool?.school_id || (typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null);
+    const activeSchoolId = resolveSchoolUuid();
      const selectedTeacherId = teacherToEdit?.teacher_id || teacherToEdit?.id;
     if (selectedTeacherId && activeSchoolId) {
       getTeacherLockStatus(selectedTeacherId, activeSchoolId).then((isLocked) => {
@@ -49,7 +66,7 @@ const {
   }, [teacherToEdit, activeSchool]);
 
   const handleToggleLock = async () => {
-    const activeSchoolId = activeSchool?.id || activeSchool?.school_id || (typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null);
+    const activeSchoolId = resolveSchoolUuid();
     const selectedTeacherId = teacherToEdit?.teacher_id || teacherToEdit?.id;
 
     if (!selectedTeacherId || !activeSchoolId) return;
@@ -100,7 +117,7 @@ const {
 useEffect(() => {
     const fetchCustomSubjectsFromDb = async () => {
       try {
-        let schoolId = activeSchool?.school_id || activeSchool?.id || localStorage.getItem('active_school_id') || localStorage.getItem('activeSchoolId');
+        let schoolId = resolveSchoolUuid();
         if (!schoolId) return;
 
         const { data, error } = await supabase
@@ -286,13 +303,20 @@ const handleDeleteTeacher = async (teacherIdToDelete) => {
   if (!window.confirm("Are you sure you want to delete this teacher assignment? This action cannot be undone.")) return;
 
   try {
-    let activeSchoolId = activeSchool?.school_id || activeSchool?.id || localStorage.getItem('active_school_id') || localStorage.getItem('activeSchoolId');
+    let activeSchoolId = resolveSchoolUuid();
 
-    const { error } = await supabase
+    let deleteQuery = supabase
       .from('teachers')
       .delete()
-      .eq('teacher_id', teacherIdToDelete)
       .eq('school_id', activeSchoolId);
+
+    if (isValidUuid(teacherIdToDelete)) {
+      deleteQuery = deleteQuery.eq('id', teacherIdToDelete);
+    } else {
+      deleteQuery = deleteQuery.eq('teacher_id', teacherIdToDelete);
+    }
+
+    const { error } = await deleteQuery;
 
     if (error) throw error;
 
@@ -333,7 +357,7 @@ const handleDeleteTeacher = async (teacherIdToDelete) => {
     }
 
     // --- 2. DUPLICATE & CLASS SUBJECT ASSIGNMENT CHECKS ---
-    const currentSchoolId = activeSchool?.school_id || activeSchool?.id || (typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null);
+    const currentSchoolId = resolveSchoolUuid();
    if (currentSchoolId) {
         const currentSchoolTeachers = (teachersList || []).filter(
           (t) => String(t.school_id || t.schoolId) === String(currentSchoolId)
@@ -402,29 +426,32 @@ const handleDeleteTeacher = async (teacherIdToDelete) => {
         }
       }
 
-    const currentSchoolTitle = activeSchool?.name || schoolName || 'Virgin Island';
-    const teacherId = teacherToEdit?.teacher_id || teacherToEdit?.id || generateTeacherId(
-      currentSchoolTitle,
-      teacherSection,
-      teacherName,
-
-      teacherPhone
-    );
+    const currentSchoolTitle = activeSchool?.name || 'Virgin Island';
+    const teacherId = (teacherToEdit?.teacher_id && !isValidUuid(teacherToEdit.teacher_id))
+      ? teacherToEdit.teacher_id
+      : generateTeacherId(
+          currentSchoolTitle,
+          teacherSection,
+          teacherName,
+          teacherPhone
+        );
 
     const signupToken = 'teach_' + Math.random().toString(36).substring(2, 9);
-    const baseUrl = typeof window !== 'undefined' ? window.location.origin : (APP_BASE_URL || 'https://classlogs.cc');
-    let activeSchoolId = activeSchool?.school_id || activeSchool?.id || localStorage.getItem('active_school_id') || localStorage.getItem('activeSchoolId');
-    let activeSchoolName = activeSchool?.name || activeSchool?.['school-name'] || schoolName;
+    const baseUrl = typeof window !== 'undefined' ? window.location.origin : 'https://classlogs.cc';
+    let activeSchoolId = resolveSchoolUuid();
+    let activeSchoolName = activeSchool?.name || activeSchool?.['school-name'] || '';
 
-    if (!activeSchoolId && activeSchoolName) {
+    if ((!activeSchoolId || !isValidUuid(activeSchoolId)) && activeSchoolName) {
       const { data: matchedSchool } = await supabase
-        .from('assigned_schools')
-        .select('school_id, id, name')
+        .from('school_details')
+        .select('id, school_id, name')
         .ilike('name', `%${activeSchoolName}%`)
         .maybeSingle();
 
       if (matchedSchool) {
-        activeSchoolId = matchedSchool.school_id || matchedSchool.id;
+        activeSchoolId = isValidUuid(matchedSchool.id)
+          ? matchedSchool.id
+          : (matchedSchool.school_id || matchedSchool.id);
       }
     }
 
@@ -477,7 +504,7 @@ const handleDeleteTeacher = async (teacherIdToDelete) => {
       signup_link: generatedLink,
       role: 'teacher',
       academic_year: getCurrentAcademicYear(),
-      qualification: teacherQualification,
+      qualification: teacherQualification === 'OTHER' ? customTeacherQualification : teacherQualification,
       photo_url: teacherPhotoPreview || null,
     };
 
@@ -485,14 +512,22 @@ const handleDeleteTeacher = async (teacherIdToDelete) => {
     let savedRecord = null;
 if (teacherToEdit) {
       const { id, teacher_id, created_at, ...updateFields } = payloadData;
-      const targetId = teacherToEdit.teacher_id || teacherToEdit.id;
 
-      const res = await supabase
+      let updateQuery = supabase
         .from('teachers')
         .update(updateFields)
-        .or(`teacher_id.eq.${targetId},id.eq.${targetId}`)
-        .eq('school_id', activeSchoolId)
-        .select('*');
+        .eq('school_id', activeSchoolId);
+
+      // Strictly filter `id` only when it is a valid UUID, otherwise filter `teacher_id` (text)
+      if (isValidUuid(teacherToEdit.id)) {
+        updateQuery = updateQuery.eq('id', teacherToEdit.id);
+      } else if (teacherToEdit.teacher_id) {
+        updateQuery = updateQuery.eq('teacher_id', teacherToEdit.teacher_id);
+      } else if (isValidUuid(teacherToEdit.teacher_id)) {
+        updateQuery = updateQuery.eq('id', teacherToEdit.teacher_id);
+      }
+
+      const res = await updateQuery.select('*');
 
       error = res.error;
       if (res.data && res.data.length > 0) savedRecord = res.data[0];
@@ -542,10 +577,6 @@ if (teacherToEdit) {
   text: "Teacher successfully assigned and time table generated, please edit and update teacher assignment in all teachers list!"
 });
 
-    // 1. Reset state to exit edit mode and clear form
-    if (typeof setTeacherToEdit === 'function') setTeacherToEdit(null);
-    if (typeof setIsEditing === 'function') setIsEditing(false);
-
     // 2. Clear all input fields back to blank registration defaults
     setTeacherName('');
     setTeacherPhone('');
@@ -554,7 +585,7 @@ if (teacherToEdit) {
     setTeacherQualification('');
     setSelectedTeacherSubjects([]);
     setSubjectSchedules({});
-    const draftSchoolId = activeSchool?.school_id || activeSchool?.id || localStorage.getItem('active_school_id') || 'default';
+    const draftSchoolId = resolveSchoolUuid() || 'default';
     localStorage.removeItem(`teacher_assignment_draft_${draftSchoolId}`);
     // 3. Call parent close handler if provided
     if (typeof onClose === 'function') onClose();
@@ -695,7 +726,7 @@ useEffect(() => {
     }
   } else {
     // Restore saved in-progress registration draft for this school if available
-    const draftSchoolId = activeSchool?.school_id || activeSchool?.id || (typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null) || 'default';
+    const draftSchoolId = resolveSchoolUuid() || 'default';
     const rawDraft = typeof window !== 'undefined' ? localStorage.getItem(`teacher_assignment_draft_${draftSchoolId}`) : null;
 
     if (rawDraft) {
@@ -730,7 +761,7 @@ useEffect(() => {
 // Auto-save in-progress new teacher registration so switching tabs or reloading never loses work
 useEffect(() => {
   if (teacherToEdit || typeof window === 'undefined') return;
-  const draftSchoolId = activeSchool?.school_id || activeSchool?.id || localStorage.getItem('active_school_id') || 'default';
+  const draftSchoolId = resolveSchoolUuid() || 'default';
   const hasAnyData = Boolean(
     teacherName || teacherPhone || teacherEmail || teacherResidence || teacherQualification || selectedTeacherSubjects.length > 0
   );
@@ -925,7 +956,7 @@ return (
     <div className="flex justify-center gap-2">
       <button
         type="button"
-        onClick={captureTeacherPhoto}
+        onClick={() => {}}
         className="bg-amber-600 hover:bg-amber-500 text-white text-xs px-4 py-2 rounded-lg font-semibold shadow-md"
       >
         📸 Capture Photo
@@ -1237,8 +1268,6 @@ return (
     <button
       type="button"
       onClick={() => {
-        if (typeof setTeacherToEdit === 'function') setTeacherToEdit(null);
-        if (typeof setIsEditing === 'function') setIsEditing(false);
         if (typeof onClose === 'function') onClose();
       }}
       className="bg-gray-600 hover:bg-gray-700 text-white font-bold px-6 py-3 rounded-lg"
