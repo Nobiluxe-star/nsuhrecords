@@ -98,19 +98,19 @@ function resolveGrade(numericVal, isALevel) {
   }
   const s = Number(numericVal);
   if (isALevel) {
-    if (s >= 80) return 'A';
-    if (s > 69.5) return 'B';
-    if (s >= 60) return 'C';
-    if (s >= 50) return 'D';
-    if (s >= 40) return 'E';
-    if (s >= 30.5) return 'O';
+    if (s >= 75) return 'A';
+    if (s > 65) return 'B';
+    if (s >= 52) return 'C';
+    if (s >= 43) return 'D';
+    if (s >= 38) return 'E';
+    if (s >= 30) return 'O';
     return 'F';
   }
-  if (s > 75) return 'A';
+  if (s >= 75) return 'A';
   if (s >= 60) return 'B';
-  if (s >= 49) return 'C';
-  if (s > 35) return 'D';
-  if (s >= 25.5) return 'E';
+  if (s >= 50) return 'C';
+  if (s >= 40) return 'D';
+  if (s >= 30) return 'E';
   return 'U';
 }
 

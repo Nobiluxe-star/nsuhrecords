@@ -111,70 +111,110 @@ export function subscribeToMockMarks({ schoolId, section, examType, onUpdate }) 
 }
 
 /**
- * 4. Comprehensive Helper to compute letter grades across all 3 Cameroonian Sections:
+ * 4. Comprehensive Helper to compute letter grades across all 3 Cameroonian Sections & Levels:
+ *
  * - General Education O-Level (Forms 1–5):
- *     0 - 25: U | 25.5 - 35: E | >35 - 48.5: D | 49 - 59.5: C | 60 - 75: B | >75: A
- *     Passes: A, B, C (minimum 4 papers)
+ *     >=75: A | >=60: B | >=50: C | >=40: D | >=30: E | <30: U
+ *     Passes: A, B, C
  * - General Education A-Level (Lower/Upper Sixth):
- *     0 - 30: F | 30.5 - 39.5: O | 40 - 49.5: E | 50 - 59.5: D | 60 - 69.5: C | >69.5 - 79.5: B | >=80: A
- *     Passes: A, B, C, D, E (minimum 2 papers) | O (Subsidiary) | F (Fail)
- * - Technical Commercial (STT) & Technical Industrial (IND):
- *     16-20 (80-100%): A | 14-15.99 (70-79%): B | 12-13.99 (60-69%): C | 10-11.99 (50-59%): D | 8-9.99 (40-49%): E | <8 (<40%): F
+ *     >=75: A | >65: B | >=52: C | >=43: D | >=38: E | >=30: O | <30: F
+ *     Passes: A, B, C, D, E | O (Subsidiary) | F (Fail)
+ *
+ * - Technical Commercial (STT) Intermediate (Forms 4–5):
+ *     >=75: A | >=60: B | >=50: C | >=40: D | >=30: E | <30: U
+ *     Passes: A, B, C
+ * - Technical Commercial (STT) Advanced (Lower/Upper Sixth):
+ *     >=75: A | >=65: B | >=50: C | >=45: D | >=38: E | >=30: O | <30: F
+ *     Passes: A, B, C, D, E | O (Subsidiary) | F (Fail)
+ *
+ * - Technical Industrial (IND) Intermediate (Years 4–5):
+ *     >=75: A | >=65: B | >=50: C | >=40: D | >=30: E | <30: U
+ *     Passes: A, B, C
+ * - Technical Industrial (IND) Advanced (Lower/Upper Sixth):
+ *     >=75: A | >=65: B | >=55: C | >=45: D | >=38: E | >=30: O | <30: F
+ *     Passes: A, B, C, D, E | O (Subsidiary) | F (Fail)
  *
  * @param {number|string} score - Score out of 100
  * @param {string} section - 'General Education', 'Technical Commercial', or 'Technical Industrial'
- * @param {boolean} isALevel - True if class is Upper Sixth or Lower Sixth
+ * @param {boolean} isAdvancedOrALevel - True if class is Lower Sixth or Upper Sixth
  */
-export function calculateGradeFrom100(score, section = 'General Education', isALevel = false) {
+export function calculateGradeFrom100(score, section = 'General Education', isAdvancedOrALevel = false) {
+  if (score === null || score === undefined || score === '' || Number.isNaN(Number(score))) {
+    return isAdvancedOrALevel ? 'F' : 'U';
+  }
+
   const mark = Number(score);
-  if (isNaN(mark) || score === null || score === undefined || score === '') {
-    return isALevel ? 'F' : 'U';
+  const sec = String(section || '').toLowerCase().trim();
+
+  // 1. TECHNICAL INDUSTRIAL (IND)
+  if (sec.includes('industrial') || sec === 'ind') {
+    if (isAdvancedOrALevel) {
+      if (mark >= 75) return 'A';
+      if (mark >= 65) return 'B';
+      if (mark >= 55) return 'C';
+      if (mark >= 45) return 'D';
+      if (mark >= 38) return 'E';
+      if (mark >= 30) return 'O';
+      return 'F';
+    }
+    if (mark >= 75) return 'A';
+    if (mark >= 65) return 'B';
+    if (mark >= 50) return 'C';
+    if (mark >= 40) return 'D';
+    if (mark >= 30) return 'E';
+    return 'U';
   }
 
-  // TECHNICAL SECTIONS: Commercial (STT) & Industrial (IND) — untouched
-  if (section === 'Technical Commercial' || section === 'Technical Industrial' || section === 'STT' || section === 'IND') {
-    if (mark >= 80) return 'A'; // 16-20/20
-    if (mark >= 70) return 'B'; // 14-15.99/20
-    if (mark >= 60) return 'C'; // 12-13.99/20
-    if (mark >= 50) return 'D'; // 10-11.99/20 (Baseline Pass)
-    if (mark >= 40) return 'E'; // 8-9.99/20
-    return 'F';                 // Below 8/20
+  // 2. TECHNICAL COMMERCIAL (STT)
+  if (sec.includes('commercial') || sec === 'stt') {
+    if (isAdvancedOrALevel) {
+      if (mark >= 75) return 'A';
+      if (mark >= 65) return 'B';
+      if (mark >= 50) return 'C';
+      if (mark >= 45) return 'D';
+      if (mark >= 38) return 'E';
+      if (mark >= 30) return 'O';
+      return 'F';
+    }
+    if (mark >= 75) return 'A';
+    if (mark >= 60) return 'B';
+    if (mark >= 50) return 'C';
+    if (mark >= 40) return 'D';
+    if (mark >= 30) return 'E';
+    return 'U';
   }
 
-  // GENERAL EDUCATION: A-Level
-  if (isALevel) {
-    if (mark >= 80) return 'A';
-    if (mark > 69.5) return 'B';
-    if (mark >= 60) return 'C';
-    if (mark >= 50) return 'D';
-    if (mark >= 40) return 'E';
-    if (mark >= 30.5) return 'O'; // Subsidiary Pass
-    return 'F';                   // Fail
+  // 3. GENERAL EDUCATION (O-Level & A-Level)
+  if (isAdvancedOrALevel) {
+    if (mark >= 75) return 'A';
+    if (mark > 65) return 'B';
+    if (mark >= 52) return 'C';
+    if (mark >= 43) return 'D';
+    if (mark >= 38) return 'E';
+    if (mark >= 30) return 'O';
+    return 'F';
   }
 
-  // GENERAL EDUCATION: O-Level
-  if (mark > 75) return 'A';
+  if (mark >= 75) return 'A';
   if (mark >= 60) return 'B';
-  if (mark >= 49) return 'C';
-  if (mark > 35) return 'D';
-  if (mark >= 25.5) return 'E';
-  return 'U';                     // Fail / Unclassified
+  if (mark >= 50) return 'C';
+  if (mark >= 40) return 'D';
+  if (mark >= 30) return 'E';
+  return 'U';
 }
 
 /**
  * 5. Helper to verify if a letter grade is considered a PASS per section/level
+ * - Intermediate / O-Level (all 3 sections): A, B, C
+ * - Advanced / A-Level (all 3 sections): A, B, C, D, E (O is Subsidiary, F is Fail)
  */
-export function isPassingGrade(grade, section = 'General Education', isALevel = false) {
+export function isPassingGrade(grade, section = 'General Education', isAdvancedOrALevel = false) {
   if (!grade) return false;
-  const g = String(grade).toUpperCase();
+  const g = String(grade).toUpperCase().trim();
 
-  if (section === 'Technical Commercial' || section === 'Technical Industrial' || section === 'STT' || section === 'IND') {
-    return ['A', 'B', 'C', 'D'].includes(g); // >= 10/20 (50/100)
+  if (isAdvancedOrALevel) {
+    return ['A', 'B', 'C', 'D', 'E'].includes(g);
   }
 
-  if (isALevel) {
-    return ['A', 'B', 'C', 'D', 'E'].includes(g); // Subsidiary 'O' and 'F' excluded from full passes
-  }
-
-  return ['A', 'B', 'C'].includes(g); // O-Level passes are A, B, C only
+  return ['A', 'B', 'C'].includes(g);
 }

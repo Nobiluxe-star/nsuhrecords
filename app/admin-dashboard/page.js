@@ -1452,7 +1452,12 @@ if (!active.has_onboarded) {
 
       if (!error && data) {
         setStudentsList(data);
-        localStorage.setItem(`nsuh_students_${currentSchoolId}`, JSON.stringify(data));
+        try {
+          const lightweightStudents = data.map(({ picture, photo_url, photo, ...rest }) => rest);
+          localStorage.setItem(`nsuh_students_${currentSchoolId}`, JSON.stringify(lightweightStudents));
+        } catch (storageErr) {
+          console.warn('Skipped localStorage student cache (quota full):', storageErr.message);
+        }
       }
     };
 
