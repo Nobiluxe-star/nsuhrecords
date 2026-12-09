@@ -619,36 +619,49 @@ export default function GeneralMock({
     }
 
     try {
-    const { data, error } = await supabase
-     .from('mockmarks')
-     .select('*')
-     .eq('school_id', effectiveSchoolId)
-     .eq('exam_type', examType)
-     .eq('academic_year', currentAcademicYear);
+      let allRows = [];
+      let from = 0;
+      const pageSize = 1000;
 
-      if (error) {
-        setLastSaveError(error.message);
-        return;
+      while (true) {
+        const { data, error } = await supabase
+          .from('mockmarks')
+          .select('*')
+          .eq('school_id', effectiveSchoolId)
+          .eq('exam_type', examType)
+          .eq('academic_year', currentAcademicYear)
+          .order('id', { ascending: true })
+          .range(from, from + pageSize - 1);
+
+        if (error) {
+          setLastSaveError(error.message);
+          return;
+        }
+
+        if (Array.isArray(data) && data.length > 0) {
+          allRows = allRows.concat(data);
+        }
+
+        if (!data || data.length < pageSize) break;
+        from += pageSize;
       }
 
-      if (Array.isArray(data)) {
-        const map = {};
-        data.forEach((row) => {
-          if (
-            row.student_id &&
-            row.subject_name &&
-            row.mark_100 !== null &&
-            row.mark_100 !== undefined &&
-            row.mark_100 !== ''
-          ) {
-            map[`${row.student_id}_${row.subject_name}`] = row;
-          }
-        });
-        setMarksData(map);
-        writeLocalJson(marksCacheKey, map);
-        idbSet(marksCacheKey, map);
-        await flushPendingQueue();
-      }
+      const map = {};
+      allRows.forEach((row) => {
+        if (
+          row.student_id &&
+          row.subject_name &&
+          row.mark_100 !== null &&
+          row.mark_100 !== undefined &&
+          row.mark_100 !== ''
+        ) {
+          map[`${row.student_id}_${row.subject_name}`] = row;
+        }
+      });
+      setMarksData(map);
+      writeLocalJson(marksCacheKey, map);
+      idbSet(marksCacheKey, map);
+      await flushPendingQueue();
     } catch (err) {
       console.warn('Using cached mockmarks:', err);
     }

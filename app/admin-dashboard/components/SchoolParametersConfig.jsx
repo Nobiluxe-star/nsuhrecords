@@ -2,10 +2,82 @@
 
 import { useState, useEffect } from 'react';
 
+function compressLogoToDataURL(file, maxSize = 256) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let { width, height } = img;
+        if (width > maxSize || height > maxSize) {
+          if (width > height) {
+            height = Math.round((height * maxSize) / width);
+            width = maxSize;
+          } else {
+            width = Math.round((width * maxSize) / height);
+            height = maxSize;
+          }
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/png', 0.85));
+      };
+      img.onerror = () => resolve(event.target.result);
+      img.src = event.target.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function purgeReportCardCaches() {
+  if (typeof window === 'undefined') return;
+  Object.keys(localStorage).forEach((k) => {
+    if (
+      k.startsWith('bg_cache_') ||
+      k.startsWith('bc_cache_') ||
+      k.startsWith('bi_cache_') ||
+      k.startsWith('ind_marksheet_') ||
+      k.startsWith('tc_marksheet_') ||
+      k.startsWith('nsuh_marksheet_')
+    ) {
+      localStorage.removeItem(k);
+    }
+  });
+  if ('indexedDB' in window) {
+    try {
+      window.indexedDB.deleteDatabase('ClassLogsBulkReportsDB');
+      window.indexedDB.deleteDatabase('ClassLogsBulkIndustrialDB');
+      window.indexedDB.deleteDatabase('ClassLogsBulkCommercialDB');
+    } catch {
+      // Ignore if database is locked
+    }
+  }
+}
+
+function safeSetStorage(key, val) {
+  if (typeof window === 'undefined' || !key) return;
+  try {
+    localStorage.setItem(key, val);
+  } catch {
+    try {
+      purgeReportCardCaches();
+      localStorage.setItem(key, val);
+    } catch {
+      // Silent fallback if storage remains full
+    }
+  }
+}
+
 export default function SchoolParametersConfig({ activeSchool, deleteBanner, setDeleteBanner, getCurrentAcademicYear, supabase }) {
   // --- Form State ---
+  const [schoolOfficialName, setSchoolOfficialName] = useState(activeSchool?.name || activeSchool?.institution_name || '');
   const [schoolMotto, setSchoolMotto] = useState('');
   const [schoolRegion, setSchoolRegion] = useState('');
+  const [schoolDivision, setSchoolDivision] = useState('');
   const [schoolLogo, setSchoolLogo] = useState('');
   const [schoolContact, setSchoolContact] = useState('');
   const [schoolEmail, setSchoolEmail] = useState('');
@@ -17,15 +89,14 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-
- // --- Fail-Safe Hydration Engine ---
+  // --- Fail-Safe Hydration Engine ---
   useEffect(() => {
     let isMounted = true;
     const CACHE_KEY = activeSchool?.id 
-  ? `cached_school_details_${activeSchool.id}` 
-  : activeSchool?.school_id 
-  ? `cached_school_details_${activeSchool.school_id}`
-  : null;
+      ? `cached_school_details_${activeSchool.id}` 
+      : activeSchool?.school_id 
+      ? `cached_school_details_${activeSchool.school_id}`
+      : null;
 
     const sanitize = (val) => (val && val !== 'EMPTY' && val !== 'NULL' ? val : '');
 
@@ -35,8 +106,10 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
         const localData = CACHE_KEY ? localStorage.getItem(CACHE_KEY) : null;
         if (localData) {
           const parsed = JSON.parse(localData);
+          if (sanitize(parsed.name)) setSchoolOfficialName(sanitize(parsed.name));
           setSchoolMotto(sanitize(parsed.motto));
           setSchoolRegion(sanitize(parsed.region));
+          setSchoolDivision(sanitize(parsed.division || parsed.subdivision));
           setSchoolLogo(sanitize(parsed.logo_url || parsed.logo));
           setSchoolContact(sanitize(parsed.contact_line));
           setSchoolEmail(sanitize(parsed.official_email));
@@ -58,7 +131,7 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
       if (isMounted) setIsLoading(false);
     }, 4000);
 
-    // 3. Silent Supabase Background Fetch
+    // 3. Silent Supabase Background Fetch (school_details is single source of truth)
     async function syncWithSupabase() {
       const hasCachedData = typeof window !== 'undefined' && CACHE_KEY ? localStorage.getItem(CACHE_KEY) : null;
       if (!hasCachedData) setIsLoading(true);
@@ -100,9 +173,12 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
 
         if (isMounted && detailsData) {
           const logo = sanitize(detailsData.logo_url);
+          const dbOfficialName = sanitize(detailsData.name) || activeSchool?.name || activeSchool?.institution_name || '';
 
+          setSchoolOfficialName(dbOfficialName);
           setSchoolMotto(sanitize(detailsData.motto));
           setSchoolRegion(sanitize(detailsData.region));
+          setSchoolDivision(sanitize(detailsData.division || detailsData.subdivision));
           setSchoolLogo(logo);
           setSchoolContact(sanitize(detailsData.contact_line));
           setSchoolEmail(sanitize(detailsData.official_email));
@@ -113,10 +189,10 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
           setAcademicYearEndDate(sanitize(detailsData.academic_year_end_date));
 
           if (typeof window !== 'undefined') {
-            localStorage.setItem(CACHE_KEY, JSON.stringify(detailsData));
-            localStorage.setItem('active_school_details', JSON.stringify(detailsData));
+            if (CACHE_KEY) safeSetStorage(CACHE_KEY, JSON.stringify(detailsData));
+            safeSetStorage('active_school_details', JSON.stringify(detailsData));
             if (logo) {
-              localStorage.setItem('active_school_logo', logo);
+              safeSetStorage('active_school_logo', logo);
               window.dispatchEvent(new Event('school-logo-updated'));
             }
           }
@@ -137,18 +213,16 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
   }, [activeSchool, supabase]);
 
   // --- Handlers ---
-  const handleLogoUpload = (e) => {
+  const handleLogoUpload = async (e) => {
     const file = e.target.files?.[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setSchoolLogo(reader.result);
-        if (typeof window !== 'undefined') {
-          localStorage.setItem('active_school_logo', reader.result);
-          window.dispatchEvent(new Event('school-logo-updated'));
-        }
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+
+    const compressedDataUrl = await compressLogoToDataURL(file, 256);
+    setSchoolLogo(compressedDataUrl);
+
+    if (typeof window !== 'undefined') {
+      safeSetStorage('active_school_logo', compressedDataUrl);
+      window.dispatchEvent(new Event('school-logo-updated'));
     }
   };
 
@@ -162,16 +236,18 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
   };
 
   // --- Save Handler ---
- // --- Save Handler ---
   const handleSaveSchoolDetails = async (e) => {
     if (e) e.preventDefault();
-    if (isSaving) return; // Prevent multiple clicks if already saving
+    if (isSaving) return;
 
-    setIsSaving(true); // <--- Start loading state
+    setIsSaving(true);
 
-    // Fallback to active school identifiers or default test values
     const targetSchoolId = activeSchool?.school_id || activeSchool?.id || 'demo-school-id';
-    const targetName = activeSchool?.name || activeSchool?.institution_name || 'Demo School';
+    const resolvedOfficialName =
+      schoolOfficialName ||
+      activeSchool?.name ||
+      activeSchool?.institution_name ||
+      'Demo School';
 
     if (!supabase) {
       if (typeof setDeleteBanner === 'function') {
@@ -184,10 +260,11 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
     try {
       const payload = {
         school_id: targetSchoolId,
-        name: targetName,
+        name: resolvedOfficialName,
         logo_url: schoolLogo || '',
         motto: schoolMotto || '',
         region: schoolRegion || '',
+        division: schoolDivision || '',
         contact_line: schoolContact || '',
         official_email: schoolEmail || '',
         rules_and_regulations: schoolRules || '',
@@ -219,17 +296,25 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
           setDeleteBanner({ type: 'error', message: customMessage });
         }
       } else {
-        // --- Offline Cache Writer ---
+        // --- Purge stale report card caches & write fresh school_details ---
         if (typeof window !== 'undefined') {
-          localStorage.setItem('cached_school_details_v1', JSON.stringify(payload));
-          localStorage.setItem('active_school_details', JSON.stringify(payload));
+          purgeReportCardCaches();
+
+          const cacheKey = activeSchool?.id
+            ? `cached_school_details_${activeSchool.id}`
+            : activeSchool?.school_id
+            ? `cached_school_details_${activeSchool.school_id}`
+            : null;
+          if (cacheKey) safeSetStorage(cacheKey, JSON.stringify(payload));
+          safeSetStorage('cached_school_details_v1', JSON.stringify(payload));
+          safeSetStorage('active_school_details', JSON.stringify(payload));
 
           if (payload.logo_url) {
-            localStorage.setItem('active_school_logo', payload.logo_url);
+            safeSetStorage('active_school_logo', payload.logo_url);
             window.dispatchEvent(new Event('school-logo-updated'));
           }
           if (payload.academic_year_start_date) {
-            localStorage.setItem('academic_year_start_date', payload.academic_year_start_date);
+            safeSetStorage('academic_year_start_date', payload.academic_year_start_date);
           }
         }
 
@@ -243,7 +328,7 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
         setDeleteBanner({ type: 'error', message: 'Network error. Please try saving again.' });
       }
     } finally {
-      setIsSaving(false); // <--- Reset button state
+      setIsSaving(false);
     }
   };
 
@@ -259,24 +344,24 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
           <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">School Official Name</label>
           <input
             type="text"
-            value={activeSchool?.name || activeSchool?.institution_name || ''}
+            value={schoolOfficialName}
             disabled
             className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-gray-400 cursor-not-allowed"
           />
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">School Motto</label>
-            <input
-              type="text"
-              value={schoolMotto}
-              onChange={(e) => setSchoolMotto(e.target.value)}
-              placeholder="e.g. Discipline, Hard Work, Success"
-              className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none"
-            />
-          </div>
+        <div>
+          <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">School Motto</label>
+          <input
+            type="text"
+            value={schoolMotto}
+            onChange={(e) => setSchoolMotto(e.target.value)}
+            placeholder="e.g. Discipline, Hard Work, Success"
+            className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none"
+          />
+        </div>
 
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">School Region (MINSEC Delegation)</label>
             <input
@@ -284,6 +369,17 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
               value={schoolRegion}
               onChange={(e) => setSchoolRegion(e.target.value)}
               placeholder="e.g. NORTH WEST REGION"
+              className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold uppercase tracking-wider text-gray-400 mb-1">School Division (MINESEC Delegation)</label>
+            <input
+              type="text"
+              value={schoolDivision}
+              onChange={(e) => setSchoolDivision(e.target.value)}
+              placeholder="e.g. MEZAM DIVISION"
               className="w-full bg-[#1f2937] border border-gray-700 rounded-lg px-4 py-2.5 text-sm text-white focus:outline-none"
             />
           </div>
@@ -296,7 +392,7 @@ export default function SchoolParametersConfig({ activeSchool, deleteBanner, set
               <img
                 src={schoolLogo}
                 alt="School Logo Preview"
-                className="h-16 w-16 object-cover rounded-lg border border-gray-700 bg-[#1f2937]"
+                className="h-16 w-16 object-contain rounded-lg border border-gray-700 bg-white p-1"
               />
             )}
             <input

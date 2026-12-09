@@ -4,7 +4,6 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { supabase } from '../../../../lib/supabase';
 import { getCurrentAcademicYear } from '../../../../lib/academicYear';
 
-
 import { 
   TECHNICAL_COMMERCIAL_CATALOG, 
   COMMERCIAL_TRADE_SERIES 
@@ -19,33 +18,135 @@ const SEQ_MAPPING = {
   'Seq 6': 'seq6_mark',
 };
 
+// ==============================================================================
+// INDEXEDDB & SAFE STORAGE HELPERS (NO QUOTA EXCEEDED ERRORS)
+// ==============================================================================
+const IDB_NAME = 'ClassLogsCommercialMarkSheetDB';
+const IDB_STORE = 'tc_marksheet_cache';
+
+const openTCMarkSheetDB = () => {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      resolve(null);
+      return;
+    }
+    const req = window.indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  });
+};
+
+const idbGetTC = async (key) => {
+  try {
+    const db = await openTCMarkSheetDB();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result ?? null);
+      req.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+};
+
+const idbSetTC = async (key, val) => {
+  try {
+    const db = await openTCMarkSheetDB();
+    if (!db) return;
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(val, key);
+  } catch {
+    // Silent catch
+  }
+};
+
+function safeSetStorage(key, val) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(key, val);
+  } catch {
+    try {
+      Object.keys(localStorage).forEach((k) => {
+        if (
+          k.startsWith('tc_marksheet_') ||
+          k.startsWith('nsuh_marksheet_') ||
+          k.startsWith('bg_cache_') ||
+          k.startsWith('bc_cache_') ||
+          k.startsWith('bi_cache_')
+        ) {
+          localStorage.removeItem(k);
+        }
+      });
+      localStorage.setItem(key, val);
+    } catch {
+      // IndexedDB already stores full cache safely
+    }
+  }
+}
+
 export default function TechnicalCommercialMarkSheet({
   activeSchool,
   classLevel,
   selectedTerm = 'Term 1',
   mockComponent,
   selectedTrade = 'ALL'
-  
 }) {
-  const [currentClassLevel, setCurrentClassLevel] = useState(
-    classLevel || TECHNICAL_COMMERCIAL_CATALOG[0] || ''
-  );
-  const [currentTerm, setCurrentTerm] = useState(selectedTerm);
-  const [currentTrade, setCurrentTrade] = useState(selectedTrade);
+  const schoolId = activeSchool?.id || activeSchool?.school_id || '';
+  const academicYear = getCurrentAcademicYear();
+  const [showMockModal, setShowMockModal] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+
+  const STORAGE_KEY_PREFIX = `tc_marksheet_${schoolId}_`;
+
+  const [currentClassLevel, setCurrentClassLevel] = useState(() => {
+    if (typeof window !== 'undefined' && schoolId) {
+      return localStorage.getItem(`${STORAGE_KEY_PREFIX}class`) || classLevel || TECHNICAL_COMMERCIAL_CATALOG[0] || '';
+    }
+    return classLevel || TECHNICAL_COMMERCIAL_CATALOG[0] || '';
+  });
+
+  const [currentTerm, setCurrentTerm] = useState(() => {
+    if (typeof window !== 'undefined' && schoolId) {
+      return localStorage.getItem(`${STORAGE_KEY_PREFIX}term`) || selectedTerm;
+    }
+    return selectedTerm;
+  });
+
+  const [currentTrade, setCurrentTrade] = useState(() => {
+    if (typeof window !== 'undefined' && schoolId) {
+      return localStorage.getItem(`${STORAGE_KEY_PREFIX}trade`) || selectedTrade || 'ALL';
+    }
+    return selectedTrade || 'ALL';
+  });
+
   const [searchTerm, setSearchTerm] = useState('');
   const [studentsData, setStudentsData] = useState([]);
   const [subjectsList, setSubjectsList] = useState([]);
+  const [tradeSubjectsMap, setTradeSubjectsMap] = useState({});
   const [isLoading, setIsLoading] = useState(false);
   const [selectedRowIds, setSelectedRowIds] = useState([]);
-
-  const academicYear = getCurrentAcademicYear();
-  const [showMockModal, setShowMockModal] = useState(false);
 
   useEffect(() => {
     if (classLevel) setCurrentClassLevel(classLevel);
     if (selectedTerm) setCurrentTerm(selectedTerm);
     if (selectedTrade) setCurrentTrade(selectedTrade);
   }, [classLevel, selectedTerm, selectedTrade]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && schoolId) {
+      safeSetStorage(`${STORAGE_KEY_PREFIX}class`, currentClassLevel);
+      safeSetStorage(`${STORAGE_KEY_PREFIX}term`, currentTerm);
+      safeSetStorage(`${STORAGE_KEY_PREFIX}trade`, currentTrade);
+    }
+  }, [currentClassLevel, currentTerm, currentTrade, schoolId, STORAGE_KEY_PREFIX]);
 
   const getSequenceFields = useCallback((term) => {
     if (term === 'Term 2') return { seqA: 'seq3_mark', seqB: 'seq4_mark' };
@@ -86,44 +187,88 @@ export default function TechnicalCommercialMarkSheet({
   };
 
   const loadCommercialData = useCallback(async () => {
-    const schoolId = activeSchool?.id || activeSchool?.school_id;
-    if (!schoolId || !currentClassLevel) return;
+    if (!schoolId || !currentClassLevel) {
+      setSubjectsList([]);
+      setStudentsData([]);
+      return;
+    }
 
-    setIsLoading(true);
     const cacheKey = `tc_marksheet_${schoolId}_${currentClassLevel}_${currentTerm}_${currentTrade}_${academicYear}`;
 
+    // 1. Instant Hydration from IndexedDB (fallback to localStorage) for zero-flicker offline view
+    let cachedPayload = await idbGetTC(cacheKey);
+    if (!cachedPayload && typeof window !== 'undefined') {
+      try {
+        const lsRaw = localStorage.getItem(cacheKey);
+        if (lsRaw) cachedPayload = JSON.parse(lsRaw);
+      } catch {
+        // Ignore parse error
+      }
+    }
+
+    if (cachedPayload && Array.isArray(cachedPayload.students) && cachedPayload.students.length > 0) {
+      if (cachedPayload.subjects) setSubjectsList(cachedPayload.subjects);
+      if (cachedPayload.tradeMap) setTradeSubjectsMap(cachedPayload.tradeMap);
+      setStudentsData(cachedPayload.students);
+      setIsLoading(false);
+    } else {
+      setIsLoading(true);
+    }
+
     try { 
-      // 1. Fetch subjects/coefficients
-      let coefQuery = supabase
+      // 2. Fetch ALL subject_coefficients rows for this school & classLevel
+      const { data: coefRows, error: coefErr } = await supabase
         .from('class_coefficients')
-        .select('subject_coefficients')
+        .select('trades_series, subject_coefficients')
         .eq('school_id', schoolId)
         .eq('classLevel', currentClassLevel.trim());
 
-      if (currentTrade && currentTrade !== 'ALL') {
-        coefQuery = coefQuery.eq('trades_series', currentTrade);
-      } else {
-        coefQuery = coefQuery.or('trades_series.eq.N/A,trades_series.is.null,trades_series.eq.FOUNDATIONAL');
-      }
-
-      const { data: coefData, error: coefErr } = await coefQuery;
       if (coefErr) throw coefErr;
 
-      let fetchedSubjects = [];
-      if (coefData && coefData.length > 0 && coefData[0].subject_coefficients) {
-        const rawSubs = coefData[0].subject_coefficients;
-        fetchedSubjects = typeof rawSubs === 'string' ? JSON.parse(rawSubs) : rawSubs;
-      }
+      const perTradeMap = {};
+      (coefRows || []).forEach((row) => {
+        const tradeKey = String(row.trades_series || 'FOUNDATIONAL').trim();
+        let rawSubs = row.subject_coefficients;
+        if (typeof rawSubs === 'string') {
+          try { rawSubs = JSON.parse(rawSubs); } catch { rawSubs = []; }
+        }
+        if (Array.isArray(rawSubs)) {
+          perTradeMap[tradeKey.toLowerCase()] = rawSubs.map((s, idx) => ({
+            id: s.id || `sub_${tradeKey}_${idx}`,
+            subject_name: s.name || s.subject_name || s.subject_code || '',
+            coefficient: parseFloat(s.coefficient || s.coef || 1)
+          }));
+        }
+      });
 
-      const mappedSubjects = fetchedSubjects.map((s, idx) => ({
-        id: s.id || `sub_${idx}`,
-        subject_name: s.name || s.subject_name || s.subject_code || '',
-        coefficient: parseFloat(s.coefficient || s.coef || 1)
-      }));
+      setTradeSubjectsMap(perTradeMap);
+
+      let mappedSubjects = [];
+      if (currentTrade && currentTrade !== 'ALL') {
+        const tKey = currentTrade.trim().toLowerCase();
+        mappedSubjects =
+          perTradeMap[tKey] ||
+          perTradeMap['foundational'] ||
+          perTradeMap['n/a'] ||
+          Object.values(perTradeMap)[0] ||
+          [];
+      } else {
+        // ALL Commercial Specialties: merge all configured subjects across every trade cleanly
+        const seenNames = new Set();
+        Object.values(perTradeMap).forEach((subArr) => {
+          subArr.forEach((sub) => {
+            const normName = (sub.subject_name || '').toLowerCase().trim();
+            if (normName && !seenNames.has(normName)) {
+              seenNames.add(normName);
+              mappedSubjects.push(sub);
+            }
+          });
+        });
+      }
 
       setSubjectsList(mappedSubjects);
 
-      // 2. Fetch students
+      // 3. Fetch students (Strict Multi-tenancy filter by school_id)
       let studentQuery = supabase
         .from('students')
         .select('*')
@@ -137,7 +282,7 @@ export default function TechnicalCommercialMarkSheet({
       const { data: students, error: studErr } = await studentQuery.order('fullName', { ascending: true });
       if (studErr) throw studErr;
 
-      // 3. Fetch marks
+      // 4. Fetch marks (Strict Multi-tenancy filter by school_id & academic_year)
       const studentIds = (students || []).map((s) => s.id);
       let marksData = [];
 
@@ -170,38 +315,56 @@ export default function TechnicalCommercialMarkSheet({
 
       setStudentsData(structuredStudents);
       
-      // Save cache offline
-      localStorage.setItem(cacheKey, JSON.stringify({
+      // Persist to IndexedDB + safe localStorage
+      const cachePayload = {
         subjects: mappedSubjects,
+        tradeMap: perTradeMap,
         students: structuredStudents,
         timestamp: Date.now()
-      }));
+      };
+      await idbSetTC(cacheKey, cachePayload);
+      safeSetStorage(cacheKey, JSON.stringify(cachePayload));
 
     } catch (err) {
-      console.error('Error loading Technical Commercial Mark Sheet, attempting offline cache:', err);
-      const cached = localStorage.getItem(cacheKey);
-      if (cached) {
-        try {
-          const parsed = JSON.parse(cached);
-          if (parsed.subjects) setSubjectsList(parsed.subjects);
-          if (parsed.students) setStudentsData(parsed.students);
-        } catch (e) {
-          console.error('Failed to parse offline cache:', e);
-      }
+      console.error('Error loading Technical Commercial Mark Sheet:', err);
+    } finally {
+      setIsLoading(false);
     }
-  } finally {
-    setIsLoading(false);
-  }
-  }, [activeSchool, currentClassLevel, currentTerm, currentTrade, academicYear]);
+  }, [schoolId, currentClassLevel, currentTerm, currentTrade, academicYear]);
 
   useEffect(() => {
     loadCommercialData();
   }, [loadCommercialData]);
 
-  const handleMarkChange = async (student, subjectName, seqColumn, rawVal) => {
-    const schoolId = activeSchool?.id || activeSchool?.school_id;
+  // Real-time Supabase Subscription for live automatic updates without page refresh
+  useEffect(() => {
     if (!schoolId) return;
 
+    const channel = supabase
+      .channel(`realtime_tc_marks_${schoolId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'marks',
+          filter: `school_id=eq.${schoolId}`
+        },
+        () => {
+          loadCommercialData();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [schoolId, loadCommercialData]);
+
+  const handleMarkChange = async (student, subjectName, seqColumn, rawVal) => {
+    if (!schoolId) return;
+
+    // Strictly preserve 0 as numeric 0; only empty string becomes null
     const parsedVal = rawVal === '' ? null : Math.min(20, Math.max(0, parseFloat(rawVal) || 0));
 
     const updatedStudents = studentsData.map((s) => {
@@ -228,13 +391,25 @@ export default function TechnicalCommercialMarkSheet({
 
     setStudentsData(updatedStudents);
 
-    // Sync to local cache immediately
+    // Sync to IndexedDB & safe localStorage immediately
     const cacheKey = `tc_marksheet_${schoolId}_${currentClassLevel}_${currentTerm}_${currentTrade}_${academicYear}`;
-    localStorage.setItem(cacheKey, JSON.stringify({
+    const cachePayload = {
       subjects: subjectsList,
+      tradeMap: tradeSubjectsMap,
       students: updatedStudents,
       timestamp: Date.now()
-    }));
+    };
+    await idbSetTC(cacheKey, cachePayload);
+    safeSetStorage(cacheKey, JSON.stringify(cachePayload));
+
+    // Invalidate report card caches so Bulk Commercial Report Card reflects 0 immediately
+    if (typeof window !== 'undefined') {
+      Object.keys(localStorage).forEach((k) => {
+        if (k.startsWith('bg_cache_') || k.startsWith('bc_cache_') || k.startsWith('bi_cache_')) {
+          localStorage.removeItem(k);
+        }
+      });
+    }
 
     try {
       await supabase.from('marks').upsert(
@@ -271,7 +446,11 @@ export default function TechnicalCommercialMarkSheet({
       let weightedSum = 0;
       let entriesCount = 0;
 
-      subjectsList.forEach((sub) => {
+      const stTradeKey = String(st.trades_series || '').trim().toLowerCase();
+      const studentSpecificSubs =
+        (currentTrade === 'ALL' && stTradeKey && tradeSubjectsMap[stTradeKey]) || subjectsList;
+
+      studentSpecificSubs.forEach((sub) => {
         const sName = sub.subject_name || sub.subject_code;
         const coef = parseFloat(sub.coefficient || 1);
         const mRecord = st.marks?.find((m) => m.subject_name === sName) || {};
@@ -310,7 +489,7 @@ export default function TechnicalCommercialMarkSheet({
       const rankIndex = sorted.findIndex((s) => s.id === st.id) + 1;
       return { ...st, rank: `${rankIndex}${getOrdinalSuffix(rankIndex)}` };
     });
-  }, [filteredStudents, subjectsList, seqA, seqB]);
+  }, [filteredStudents, subjectsList, tradeSubjectsMap, currentTrade, seqA, seqB]);
 
   function getOrdinalSuffix(n) {
     const s = ['th', 'st', 'nd', 'rd'];
@@ -347,24 +526,9 @@ export default function TechnicalCommercialMarkSheet({
       };
     });
 
-    filteredStudents.forEach((st) => {
-      let studentWeightedSum = 0;
-      let studentCoefSum = 0;
-
-      subjectsList.forEach((sub) => {
-        const sName = sub.subject_name || sub.subject_code;
-        const coef = parseFloat(sub.coefficient || 1);
-        const mRecord = st.marks?.find((m) => m.subject_name === sName) || {};
-        const avg = calculateProRataSubjectMark(mRecord, seqA, seqB);
-
-        if (avg !== null) {
-          studentWeightedSum += avg * coef;
-          studentCoefSum += coef;
-        }
-      });
-
-      if (studentCoefSum > 0) {
-        totalStudentAveragesSum += studentWeightedSum / studentCoefSum;
+    studentsWithMetrics.forEach((st) => {
+      if (st.studentAvg !== null) {
+        totalStudentAveragesSum += st.studentAvg;
         studentsWithAvgCount += 1;
       }
     });
@@ -374,7 +538,7 @@ export default function TechnicalCommercialMarkSheet({
       : '-';
 
     return { subjectStats: subjectStatsMap, classAvg: computedClassAvg };
-  }, [filteredStudents, subjectsList, seqA, seqB]);
+  }, [filteredStudents, subjectsList, studentsWithMetrics, seqA, seqB]);
 
   // Exact requested exportToExcel implementation
   const exportToExcel = () => {
@@ -426,10 +590,10 @@ export default function TechnicalCommercialMarkSheet({
       tableHtml += `</tr></thead><tbody>`;
 
       // Structure to dynamically compute subject statistics
-      const subjectStats = {};
+      const expSubjectStats = {};
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code;
-        subjectStats[sName] = { total: 0, count: 0, passed: 0 };
+        expSubjectStats[sName] = { total: 0, count: 0, passed: 0 };
       });
 
       let classTotalAvg = 0;
@@ -442,7 +606,7 @@ export default function TechnicalCommercialMarkSheet({
         tableHtml += `<td>${st.fullName || ''}</td>`;
         tableHtml += `<td>${st.uniqueCode || ''}</td>`;
 
-        if (st.numericAvg !== undefined && !isNaN(st.numericAvg)) {
+        if (st.numericAvg !== undefined && st.numericAvg !== null && !isNaN(st.numericAvg)) {
           classTotalAvg += parseFloat(st.numericAvg);
           validStudentCount++;
         }
@@ -457,10 +621,10 @@ export default function TechnicalCommercialMarkSheet({
           // Track subject mark averages
           const subjAvg = calculateProRataSubjectMark(mRecord, exportSeqA, exportSeqB);
           if (subjAvg !== null && !isNaN(subjAvg)) {
-            subjectStats[sName].total += subjAvg;
-            subjectStats[sName].count += 1;
+            expSubjectStats[sName].total += subjAvg;
+            expSubjectStats[sName].count += 1;
             if (subjAvg >= 10) {
-              subjectStats[sName].passed += 1;
+              expSubjectStats[sName].passed += 1;
             }
           }
 
@@ -476,26 +640,24 @@ export default function TechnicalCommercialMarkSheet({
       });
 
       // 3. Subject Summary Rows (Subject Average & % Passed)
-      // Row 1: Subject Average
       tableHtml += `<tr style="background-color: #0F172A; color: #10B981; font-weight: bold;">`;
       tableHtml += `<td colspan="3" style="text-align: right;">Subject Average</td>`;
 
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code;
-        const stats = subjectStats[sName];
+        const stats = expSubjectStats[sName];
         const avgDisplay = stats && stats.count > 0 ? (stats.total / stats.count).toFixed(2) : '-';
         tableHtml += `<td colspan="2" style="text-align: center;">${avgDisplay}</td>`;
       });
 
       tableHtml += `<td colspan="4"></td></tr>`;
 
-      // Row 2: % Passed (>= 10/20)
       tableHtml += `<tr style="background-color: #0F172A; color: #10B981; font-weight: bold;">`;
       tableHtml += `<td colspan="3" style="text-align: right;">% Passed (&ge;10/20)</td>`;
 
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code;
-        const stats = subjectStats[sName];
+        const stats = expSubjectStats[sName];
         const passPctDisplay = stats && stats.count > 0 ? `${((stats.passed / stats.count) * 100).toFixed(0)}%` : '-';
         tableHtml += `<td colspan="2" style="text-align: center;">${passPctDisplay}</td>`;
       });
@@ -583,351 +745,236 @@ export default function TechnicalCommercialMarkSheet({
   }, [currentTerm, studentsWithMetrics]);
 
   return (
-    <div className="p-6 bg-[#0F172A] rounded-xl border border-gray-800 text-white space-y-4">
-      {/* Header Controls */}
-      {/* Header Block */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-gray-800">
-        <div>
-          <h2 className="text-base sm:text-xl font-bold text-[#10B981]">Technical Commercial (STT) Master Mark Sheet</h2>
-          <p className="text-xs text-gray-400 mt-0.5">
-            Class: <span className="text-white font-medium">{currentClassLevel}</span> | Term: <span className="text-white font-medium">{currentTerm}</span>
-          </p>
-        </div>
-      {/* Top-Right Badge & Action Button */}
-<div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto">
-  {/* PreMock / Mock Dashboard Launch Button */}
-  <button
-    type="button"
-    onClick={() => setShowMockModal(true)}
-    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-sm shrink-0"
-  >
-    <span>🏆</span> PreMock / Mock Results
-  </button>
+    <div
+      className={
+        isFullScreen
+          ? 'fixed inset-0 z-50 w-screen h-[100dvh] bg-[#0B1120] text-white flex flex-col overflow-hidden'
+          : 'w-full text-white flex flex-col space-y-2'
+      }
+    >
+      {/* Flat Top Bar & Controls (No outer card border or heavy padding) */}
+      <div className={`flex flex-col gap-2 ${isFullScreen ? 'p-2.5 bg-[#0F172A] border-b border-gray-800 shrink-0' : 'pb-1'}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm sm:text-lg font-bold text-[#10B981] leading-tight">
+              Technical Commercial (STT) Master Mark Sheet
+            </h2>
+            <p className="text-[11px] text-gray-400">
+              {currentClassLevel} • {currentTerm} • {academicYear}
+            </p>
+          </div>
 
-  <div className="px-2.5 py-1 bg-emerald-950/80 border border-emerald-500/40 text-emerald-400 text-[11px] font-bold rounded-md">
-    Academic Year: {academicYear}
-  </div>
-          <button
-            type="button"
-            onClick={exportToExcel}
-            className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-sm shrink-0"
-          >
-            <span>📊</span> Download Excel
-          </button>
-        </div>
-      </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsFullScreen((prev) => !prev)}
+              className="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 font-bold text-xs rounded-lg transition-colors shrink-0"
+            >
+              {isFullScreen ? '✕ Exit Full Screen' : '⛶ Full Screen'}
+            </button>
 
-      {/* Filter Controls Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2.5 pt-2">
-        {/* Class Level Selector */}
-        <div>
-          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Class Level</label>
+            <button
+              type="button"
+              onClick={() => setShowMockModal(true)}
+              className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg transition-colors shrink-0"
+            >
+              🏆 Mock
+            </button>
+
+            <button
+              type="button"
+              onClick={exportToExcel}
+              className="px-2.5 py-1.5 bg-[#10B981] hover:bg-[#0ea5e9] text-black font-bold text-xs rounded-lg transition-colors shrink-0"
+            >
+              📊 Excel
+            </button>
+          </div>
+        </div>
+
+        {/* Compact Single-Row Filter Bar */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
           <select
             value={currentClassLevel}
             onChange={(e) => setCurrentClassLevel(e.target.value)}
-            className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
+            className="w-full px-2 py-1.5 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
           >
             {TECHNICAL_COMMERCIAL_CATALOG.map((cls) => (
               <option key={cls} value={cls}>{cls}</option>
             ))}
           </select>
-        </div>
 
-        {/* Term Selector */}
-        <div>
-          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Term</label>
           <select
             value={currentTerm}
             onChange={(e) => setCurrentTerm(e.target.value)}
-            className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
+            className="w-full px-2 py-1.5 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
           >
             <option value="Term 1">Term 1</option>
             <option value="Term 2">Term 2</option>
             <option value="Term 3">Term 3</option>
           </select>
-        </div>
 
-        {/* Trade Selector */}
-        <div>
-          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Trade / Specialty</label>
           <select
             value={currentTrade}
             onChange={(e) => setCurrentTrade(e.target.value)}
-            className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
+            className="w-full px-2 py-1.5 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
           >
             <option value="ALL">All Commercial Specialties</option>
             {COMMERCIAL_TRADE_SERIES.map((trade) => (
               <option key={trade} value={trade}>{trade}</option>
             ))}
           </select>
-        </div>
 
-        {/* Search Input */}
-        <div>
-          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Search Student</label>
           <input
             type="text"
             placeholder="Search student..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
+            className="w-full px-2 py-1.5 bg-gray-900 border border-gray-700 rounded-lg text-xs text-white focus:border-[#10B981] focus:outline-none"
           />
         </div>
       </div>
 
-      {/* Marks Table */}
-      {isLoading ? (
-        <p className="text-gray-400 text-sm py-4">Loading Technical Commercial mark sheet records...</p>
+      {/* SINGLE FLAT UNIFIED MARK SHEET SURFACE (ZERO LAYERS, NO DUPLICATE TABLES) */}
+      {isLoading && studentsData.length === 0 ? (
+        <p className="text-gray-400 text-sm py-6 text-center">Loading Technical Commercial mark sheet records...</p>
       ) : (
-       <div className="overflow-x-auto touch-pan-x max-h-[600px] border border-gray-800 rounded-lg relative">
-        
-         {/* MOBILE-OPTIMIZED LANDSCAPE MARK ENTRY (FOREST GREEN & WHITE BEIGE THEME) */}
-         <div className="block md:hidden overflow-x-auto bg-[#FDFBF7] -mx-4 w-[calc(100%+2rem)] border-y border-[#064e3b]">
-            <div className="text-[10px] text-[#064e3b] font-bold pb-1.5 text-center border-b border-[#064e3b]/30 mb-2">
-              💡 Rotate phone to landscape for optimal multi-student view
-            </div>
-
-            <table className="w-full text-left border-collapse text-xs bg-[#FDFBF7] text-slate-900 min-w-[650px]">
-              <thead>
-                <tr className="bg-[#064e3b] text-[#FDFBF7]">
-                  <th className="p-2 border border-[#064e3b] text-center w-[30px] font-bold">N°</th>
-                  <th className="p-2 border border-[#064e3b] font-bold min-w-[130px]">Student Name</th>
-                  <th className="p-2 border border-[#064e3b] text-center min-w-[80px]">Matricule</th>
-                  <th className="p-2 border border-[#064e3b] text-center min-w-[100px]">Trade/Specialty</th>
-                  {subjectsList.map((sub, idx) => (
-                    <th key={sub.id || sub.subject_name || `mob-sub-${idx}`} className="p-1.5 border border-[#064e3b] text-center text-[11px] min-w-[90px]">
-                      <div className="font-bold truncate text-white">{sub.subject_name || sub.subject_code}</div>
-                      <div className="text-[9px] text-emerald-200 font-normal">Coef: {sub.coefficient || 1}</div>
-                    </th>
-                  ))}
-                  <th className="p-2 border border-[#064e3b] text-center font-bold min-w-[60px] text-amber-300">Avg</th>
-                  <th className="p-2 border border-[#064e3b] text-center font-bold min-w-[50px] text-amber-200">Rank</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredStudents.length === 0 ? (
-                  <tr>
-                    <td colSpan={6 + subjectsList.length} className="p-4 text-center text-slate-500 italic">
-                      No Technical Commercial student records found for {currentClassLevel}.
-                    </td>
-                  </tr>
-                ) : (
-                  studentsWithMetrics.map((st, idx) => (
-                    <tr key={st.id || idx} className="border-b border-[#064e3b]/20 hover:bg-[#064e3b]/5">
-                      <td className="p-1.5 border border-[#064e3b]/30 text-center text-slate-600 font-mono text-[10px]">
-                        {idx + 1}
-                      </td>
-                      <td className="p-1.5 border border-[#064e3b]/30 font-bold text-[#064e3b] truncate max-w-[130px]">
-                        {st.fullName}
-                      </td>
-                      <td className="p-1.5 border border-[#064e3b]/30 text-center text-slate-500 font-mono text-[10px]">
-                        {st.uniqueCode}
-                      </td>
-                      <td className="p-1.5 border border-[#064e3b]/30 text-center text-[#064e3b] font-bold text-[10px]">
-                        {st.trades_series || 'FOUNDATIONAL'}
-                      </td>
-
-                      {/* Marks Input Cells */}
-                      {subjectsList.map((sub, subIdx) => {
-                        const sName = sub.subject_name || sub.subject_code;
-                        const mRecord = st.marks?.find((m) => m.subject_name === sName) || {};
-
-                        return (
-                          <td key={sub.id || sName || `tc-mob-cell-${subIdx}`} className="p-1 border border-[#064e3b]/30 text-center">
-                            <div className="flex space-x-1 justify-center">
-                              <input
-                                type="number"
-                                min="0"
-                                max="20"
-                                step="0.5"
-                                placeholder={currentTerm === 'Term 1' ? 'S1' : currentTerm === 'Term 2' ? 'S3' : 'S5'}
-                                value={mRecord[seqA] ?? ''}
-                                onChange={(e) => handleMarkChange(st, sName, seqA, e.target.value)}
-                                className="w-9 p-1 bg-[#FDFBF7] border border-[#064e3b]/60 rounded text-center text-[#064e3b] font-bold focus:ring-2 focus:ring-[#064e3b] outline-none text-xs"
-                              />
-                              <input
-                                type="number"
-                                min="0"
-                                max="20"
-                                step="0.5"
-                                placeholder={currentTerm === 'Term 1' ? 'S2' : currentTerm === 'Term 2' ? 'S4' : 'S6'}
-                                value={mRecord[seqB] ?? ''}
-                                onChange={(e) => handleMarkChange(st, sName, seqB, e.target.value)}
-                                className="w-9 p-1 bg-[#FDFBF7] border border-[#064e3b]/60 rounded text-center text-[#064e3b] font-bold focus:ring-2 focus:ring-[#064e3b] outline-none text-xs"
-                              />
-                            </div>
-                          </td>
-                        );
-                      })}
-                      <td className="p-1 border border-[#064e3b]/30 text-center font-black text-[#064e3b] bg-[#064e3b]/5">
-                        {st.formattedAvg}
-                      </td>
-                      <td className="p-1 border border-[#064e3b]/30 text-center font-bold text-slate-700 bg-[#064e3b]/5">
-                        {st.rank}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-
-              {/* Live Summary Footer */}
-              <tfoot className="bg-[#064e3b] font-bold text-[#FDFBF7] border-t-2 border-[#064e3b]">
-                <tr>
-                  <td colSpan={4} className="p-2 border border-[#064e3b] text-right text-emerald-100">
-                    Subject Average
-                  </td>
-                  {subjectsList.map((sub, idx) => {
-                    const sName = sub.subject_name || sub.subject_code;
-                    return (
-                      <td key={sub.id || idx} className="p-2 border border-[#064e3b] text-center font-mono">
-                        {subjectStats[sName]?.avg || '-'}
-                      </td>
-                    );
-                  })}
-                  <td colSpan={2} className="p-2 border border-[#064e3b]"></td>
-                </tr>
-
-                <tr>
-                  <td colSpan={4} className="p-2 border border-[#064e3b] text-right text-emerald-100">
-                    % Passed (&ge;10/20)
-                  </td>
-                  {subjectsList.map((sub, idx) => {
-                    const sName = sub.subject_name || sub.subject_code;
-                    return (
-                      <td key={sub.id || idx} className="p-2 border border-[#064e3b] text-center text-amber-300 font-mono">
-                        {subjectStats[sName]?.passPct || '-'}
-                      </td>
-                    );
-                  })}
-                  <td colSpan={2} className="p-2 border border-[#064e3b]"></td>
-                </tr>
-
-                <tr className="bg-[#043e2f] text-white">
-                  <td colSpan={6 + subjectsList.length} className="p-2.5 border border-[#064e3b] text-center text-xs font-black text-emerald-200 uppercase tracking-wide">
-                    Overall Class Average: {classAvg} / 20
-                  </td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-       <table className="hidden md:table w-full text-left border-collapse text-xs">
-            <thead className="sticky top-0 bg-[#1E293B] text-[#10B981] z-20">
+        <div
+          className={
+            isFullScreen
+              ? 'flex-1 w-full overflow-auto overscroll-contain bg-[#FDFBF7]'
+              : 'w-full h-[calc(100dvh-165px)] min-h-[480px] overflow-auto overscroll-contain bg-[#FDFBF7] border-y sm:border border-[#064e3b]'
+          }
+        >
+          <table className="w-full text-left border-collapse text-xs bg-[#FDFBF7] text-slate-900">
+            <thead className="sticky top-0 bg-[#064e3b] text-[#FDFBF7] z-30 shadow-sm">
               <tr>
-                <th className="p-2.5 border border-gray-700 min-w-[40px] text-center bg-[#1E293B]">N°</th>
-                
-                {/* ONLY Student Name is Sticky */}
-                <th className="p-2.5 border border-gray-700 min-w-[180px] sticky left-0 bg-[#1E293B] z-30 shadow-r">
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 w-[34px] text-center bg-[#064e3b] font-bold">
+                  N°
+                </th>
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 min-w-[125px] max-w-[140px] sm:min-w-[180px] sm:max-w-none sticky left-0 bg-[#064e3b] text-[#FDFBF7] z-30 font-bold text-left shadow-[2px_0_4px_rgba(0,0,0,0.18)]">
                   Student Name
                 </th>
-                <th className="p-2.5 border border-gray-700 min-w-[120px]">Matricule</th>
-                <th className="p-2.5 border border-gray-700 min-w-[120px]">Trade/Specialty</th>
-                
-                {subjectsList.map((sub) => (
-                  <th key={sub.id || sub.subject_name} className="p-2 border border-gray-700 text-center min-w-[120px]">
-                    <div>{sub.subject_name || sub.subject_code}</div>
-                    <div className="text-[10px] text-gray-400">Coeff: {sub.coefficient || 1}</div>
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 min-w-[95px] bg-[#064e3b] text-[#FDFBF7] font-bold text-center">
+                  Matricule
+                </th>
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 min-w-[95px] bg-[#064e3b] text-emerald-200 font-bold text-center">
+                  Trade
+                </th>
+
+                {subjectsList.map((sub, idx) => (
+                  <th key={sub.id || sub.subject_name || `sub-${idx}`} className="p-2 border-r border-b border-[#FDFBF7]/20 text-center min-w-[104px] sm:min-w-[120px] bg-[#064e3b]">
+                    <div className="font-bold text-white text-[11px] sm:text-xs leading-tight">
+                      {sub.subject_name || sub.subject_code}
+                    </div>
+                    <div className="text-[9px] sm:text-[10px] text-emerald-200 font-medium">
+                      Coef: {sub.coefficient || 1}
+                    </div>
                   </th>
                 ))}
-                <th className="p-2 border border-gray-700 text-center min-w-[90px] bg-[#1E293B] text-amber-400">
-                  Total Coeff
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 text-center min-w-[72px] bg-[#064e3b] text-amber-300 font-bold">
+                  Coef
                 </th>
-                <th className="p-2 border border-gray-700 text-center min-w-[90px] bg-[#1E293B] text-emerald-400">
-                  Student Avg
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 text-center min-w-[76px] bg-[#064e3b] text-emerald-200 font-bold">
+                  Avg
                 </th>
-                <th className="p-2 border border-gray-700 text-center min-w-[80px] bg-[#1E293B] text-purple-400">
+                <th className="p-2 border-r border-b border-[#FDFBF7]/20 text-center min-w-[64px] bg-[#064e3b] text-amber-200 font-bold">
                   Rank
                 </th>
-                <th className="p-2 border border-gray-700 text-center min-w-[100px] bg-[#1E293B] text-sky-400">
+                <th className="p-2 border-b border-[#FDFBF7]/20 text-center min-w-[84px] bg-[#064e3b] text-slate-100 font-bold">
                   Status
                 </th>
               </tr>
             </thead>
+
             <tbody>
               {filteredStudents.length === 0 ? (
                 <tr>
-                  <td colSpan={8 + subjectsList.length} className="p-6 text-center text-gray-400">
+                  <td colSpan={8 + subjectsList.length} className="p-6 text-center text-slate-500 italic">
                     No Technical Commercial student records found for {currentClassLevel}.
                   </td>
                 </tr>
               ) : (
                 studentsWithMetrics.map((st, idx) => {
                   const isSelected = selectedRowIds.includes(st.id);
-                  const rowBg = isSelected 
-                    ? 'bg-emerald-950/60 border-emerald-500/50' 
-                    : 'hover:bg-gray-800/50';
+                  const rowBg = isSelected
+                    ? 'bg-emerald-100/80 border-b border-[#064e3b]/40'
+                    : 'border-b border-[#064e3b]/20 hover:bg-[#064e3b]/5';
+                  const stickyCellBg = isSelected ? 'bg-emerald-100' : 'bg-[#FDFBF7]';
 
                   return (
-                    <tr 
-                      key={st.id || idx} 
+                    <tr
+                      key={st.id || idx}
                       onClick={(e) => handleRowClick(st.id, e)}
-                      className={`border-b border-gray-800 cursor-pointer transition-colors ${rowBg}`}
+                      className={`cursor-pointer transition-colors duration-100 ${rowBg}`}
                     >
-                      <td className="p-2 border border-gray-800 text-center text-gray-400">{idx + 1}</td>
-                      
-                      {/* ONLY Student Name is Sticky */}
-                      <td className={`p-2 border border-gray-800 font-medium text-white sticky left-0 z-10 ${isSelected ? 'bg-[#1a2e26]' : 'bg-[#0F172A]'}`}>
+                      <td className="p-1.5 border border-[#064e3b]/30 text-center text-slate-600 font-mono text-[10px]">
+                        {idx + 1}
+                      </td>
+                      <td className={`p-1.5 sm:p-2 border border-[#064e3b]/30 font-bold text-[#064e3b] sticky left-0 ${stickyCellBg} z-20 truncate max-w-[135px] sm:max-w-[200px] shadow-[2px_0_4px_rgba(0,0,0,0.06)]`}>
                         {st.fullName}
                       </td>
-                      <td className="p-2 border border-gray-800 text-gray-400">
+                      <td className="p-1.5 border border-[#064e3b]/30 text-slate-500 font-mono text-[10px] text-center">
                         {st.uniqueCode}
                       </td>
-                      <td className="p-2 border border-gray-800 text-emerald-400 font-semibold">
+                      <td className="p-1.5 border border-[#064e3b]/30 text-[#064e3b] font-bold text-[10px] text-center">
                         {st.trades_series || 'FOUNDATIONAL'}
                       </td>
 
-                      {subjectsList.map((sub) => {
+                      {subjectsList.map((sub, subIdx) => {
                         const sName = sub.subject_name || sub.subject_code;
                         const mRecord = st.marks?.find((m) => m.subject_name === sName) || {};
 
                         return (
-                          <td key={sub.id || sName} className="p-1 border border-gray-800 text-center">
-                            <div className="flex space-x-1 justify-center">
+                          <td key={sub.id || sName || `tc-cell-${subIdx}`} className="p-1 border border-[#064e3b]/30 text-center">
+                            <div className="flex space-x-1 justify-center" onClick={(e) => e.stopPropagation()}>
                               <input
                                 type="number"
+                                inputMode="decimal"
                                 min="0"
                                 max="20"
                                 step="0.5"
                                 placeholder={currentTerm === 'Term 1' ? 'S1' : currentTerm === 'Term 2' ? 'S3' : 'S5'}
                                 value={mRecord[seqA] ?? ''}
                                 onChange={(e) => handleMarkChange(st, sName, seqA, e.target.value)}
-                                className="w-11 p-1 bg-gray-900 border border-gray-700 rounded text-center text-white focus:border-[#10B981] focus:outline-none"
+                                className="w-11 h-8 p-1 bg-[#FDFBF7] border border-[#064e3b]/60 rounded text-center text-[#064e3b] font-bold focus:ring-2 focus:ring-[#064e3b] focus:outline-none text-xs"
                               />
                               <input
                                 type="number"
+                                inputMode="decimal"
                                 min="0"
                                 max="20"
                                 step="0.5"
                                 placeholder={currentTerm === 'Term 1' ? 'S2' : currentTerm === 'Term 2' ? 'S4' : 'S6'}
                                 value={mRecord[seqB] ?? ''}
                                 onChange={(e) => handleMarkChange(st, sName, seqB, e.target.value)}
-                                className="w-11 p-1 bg-gray-900 border border-gray-700 rounded text-center text-white focus:border-[#10B981] focus:outline-none"
+                                className="w-11 h-8 p-1 bg-[#FDFBF7] border border-[#064e3b]/60 rounded text-center text-[#064e3b] font-bold focus:ring-2 focus:ring-[#064e3b] focus:outline-none text-xs"
                               />
                             </div>
                           </td>
                         );
                       })}
-                      <td className="p-2 border border-gray-700 text-center font-medium text-amber-400 bg-gray-900/40">
+                      <td className="p-1.5 border border-[#064e3b]/30 text-center font-bold text-amber-800 bg-[#064e3b]/5">
                         {st.totalCoef}
                       </td>
-                      <td className="p-2 border border-gray-700 text-center font-bold text-emerald-400 bg-gray-900/40">
+                      <td className="p-1.5 border border-[#064e3b]/30 text-center font-black text-[#064e3b] bg-[#064e3b]/5 text-xs sm:text-sm">
                         {st.formattedAvg}
                       </td>
-                      <td className="p-2 border border-gray-700 text-center font-medium text-purple-300 bg-gray-900/40">
+                      <td className="p-1.5 border border-[#064e3b]/30 text-center font-bold text-slate-700 bg-[#064e3b]/5">
                         {st.rank}
                       </td>
-                      <td className="p-2 border border-gray-700 text-center bg-gray-900/40">
+                      <td className="p-1.5 border border-[#064e3b]/30 text-center bg-[#064e3b]/5">
                         {st.status === 'Passed' && (
-                          <span className="px-2 py-0.5 rounded text-xs font-semibold bg-blue-950/80 text-blue-400 border border-blue-600/50">
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-700 text-white">
                             Passed
                           </span>
                         )}
                         {st.status === 'Failed' && (
-                          <span className="px-2 py-0.5 rounded text-xs font-semibold bg-red-950/80 text-red-400 border border-red-600/50">
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-700 text-white">
                             Failed
                           </span>
                         )}
                         {st.status === 'Pending' && (
-                          <span className="px-2 py-0.5 rounded text-xs font-semibold bg-amber-950/80 text-amber-400 border border-amber-600/50">
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-400">
                             Pending
                           </span>
                         )}
@@ -937,40 +984,40 @@ export default function TechnicalCommercialMarkSheet({
                 })
               )}
             </tbody>
-            <tfoot className="bg-[#1E293B] font-semibold text-emerald-400 border-t-2 border-emerald-500">
+
+            <tfoot className="bg-[#064e3b] font-bold text-[#FDFBF7] border-t-2 border-[#064e3b]">
               <tr>
-                <td colSpan={4} className="p-2 border border-gray-700 text-right text-gray-300">
+                <td colSpan={4} className="p-2 border border-[#064e3b] text-right text-emerald-100 sticky left-0 bg-[#064e3b] z-20">
                   Subject Average
                 </td>
-                {subjectsList.map((sub) => {
+                {subjectsList.map((sub, idx) => {
                   const sName = sub.subject_name || sub.subject_code;
                   return (
-                    <td key={sub.id || sName} className="p-2 border border-gray-700 text-center">
+                    <td key={sub.id || sName || `foot-avg-${idx}`} className="p-2 border border-[#064e3b] text-center font-mono">
                       {subjectStats[sName]?.avg || '-'}
                     </td>
                   );
                 })}
-                <td colSpan={4} className="p-2 border border-gray-700 bg-gray-900/50"></td>
+                <td colSpan={4} className="p-2 border border-[#064e3b] bg-[#043e2f]"></td>
               </tr>
 
               <tr>
-                <td colSpan={4} className="p-2 border border-gray-700 text-right text-gray-300">
+                <td colSpan={4} className="p-2 border border-[#064e3b] text-right text-emerald-100 sticky left-0 bg-[#064e3b] z-20">
                   % Passed (&ge;10/20)
                 </td>
-                {subjectsList.map((sub) => {
+                {subjectsList.map((sub, idx) => {
                   const sName = sub.subject_name || sub.subject_code;
-
                   return (
-                    <td key={sub.id || sName} className="p-2 border border-gray-700 text-center text-blue-400">
+                    <td key={sub.id || sName || `foot-pass-${idx}`} className="p-2 border border-[#064e3b] text-center text-amber-300 font-mono">
                       {subjectStats[sName]?.passPct || '-'}
                     </td>
                   );
                 })}
-                <td colSpan={4} className="p-2 border border-gray-700 bg-gray-900/50"></td>
+                <td colSpan={4} className="p-2 border border-[#064e3b] bg-[#043e2f]"></td>
               </tr>
 
-              <tr className="text-white bg-slate-800/80">
-                <td colSpan={8 + subjectsList.length} className="p-2 border border-gray-700 text-center text-sm font-bold text-emerald-400">
+              <tr className="bg-[#043e2f] text-white">
+                <td colSpan={8 + subjectsList.length} className="p-2 border border-[#064e3b] text-center text-xs sm:text-sm font-black text-emerald-200 uppercase tracking-wide">
                   Overall Class Average: {classAvg} / 20
                 </td>
               </tr>
@@ -979,155 +1026,159 @@ export default function TechnicalCommercialMarkSheet({
         </div>
       )}
 
-      {/* Analytics */}
-      <div className="mt-8 grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-md font-bold text-emerald-400 flex items-center gap-2">
-              🏆 Term Subject Champions
-            </h3>
-            <span className="text-xs text-slate-400">Best Mark per Subject</span>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-            {subjectsList.map((sub) => {
-              const sName = sub.subject_name || sub.subject_code;
-              const champ = subjectChampions[sName];
-              return (
-                <div key={sub.id || sName} className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-3">
-                  <span className="text-xs font-semibold text-slate-400 block truncate">{sName}</span>
-                  {champ ? (
-                    <div className="mt-1">
-                      <p className="text-sm font-bold text-white truncate">{champ.name}</p>
-                      <p className="text-xs font-semibold text-emerald-400 mt-0.5">{champ.score} / 20</p>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-500 mt-1">No marks yet</p>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg">
-          <div className="flex items-center justify-between mb-4">
-            <h3 className="text-md font-bold text-amber-400 flex items-center gap-2">
-              ⚠️ Academic Risk Warnings
-            </h3>
-            <span className="text-xs text-amber-500/80 font-medium">Lowest 2 Averages</span>
-          </div>
-
-          {lowestPerformers.length > 0 ? (
-            <div className="space-y-3">
-              {lowestPerformers.map((st, i) => (
-                <div key={st.id || i} className="bg-red-950/20 border border-red-900/40 rounded-lg p-3 flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-bold text-white">{st.fullName}</p>
-                    <p className="text-xs text-slate-400 mt-0.5">Rank: <span className="text-amber-300 font-semibold">{st.rank}</span></p>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-sm font-bold text-red-400">{st.formattedAvg} / 20</span>
-                    <span className="block text-[10px] text-red-500 font-semibold uppercase tracking-wider">Intervene</span>
-                  </div>
-                </div>
-              ))}
+      {/* Analytics Section (Hidden in Full-Screen Entry Mode) */}
+      {!isFullScreen && (
+        <div className="mt-6 grid grid-cols-1 lg:grid-cols-3 gap-4 px-1">
+          <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm sm:text-md font-bold text-emerald-400">
+                🏆 Term Subject Champions
+              </h3>
+              <span className="text-xs text-slate-400">Best Mark per Subject</span>
             </div>
-          ) : (
-            <p className="text-xs text-slate-500 italic">No low-performing data available yet.</p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+              {subjectsList.map((sub) => {
+                const sName = sub.subject_name || sub.subject_code;
+                const champ = subjectChampions[sName];
+                return (
+                  <div key={sub.id || sName} className="bg-slate-800/60 border border-slate-700/60 rounded-lg p-2.5">
+                    <span className="text-xs font-semibold text-slate-400 block truncate">{sName}</span>
+                    {champ ? (
+                      <div className="mt-1">
+                        <p className="text-sm font-bold text-white truncate">{champ.name}</p>
+                        <p className="text-xs font-semibold text-emerald-400 mt-0.5">{champ.score} / 20</p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500 mt-1">No marks yet</p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm sm:text-md font-bold text-amber-400">
+                ⚠️ Academic Risk Warnings
+              </h3>
+              <span className="text-xs text-amber-500/80 font-medium">Lowest 2 Averages</span>
+            </div>
+
+            {lowestPerformers.length > 0 ? (
+              <div className="space-y-2.5">
+                {lowestPerformers.map((st, i) => (
+                  <div key={st.id || i} className="bg-red-950/20 border border-red-900/40 rounded-lg p-2.5 flex items-center justify-between">
+                    <div>
+                      <p className="text-sm font-bold text-white">{st.fullName}</p>
+                      <p className="text-xs text-slate-400 mt-0.5">Rank: <span className="text-amber-300 font-semibold">{st.rank}</span></p>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-sm font-bold text-red-400">{st.formattedAvg} / 20</span>
+                      <span className="block text-[10px] text-red-500 font-semibold uppercase tracking-wider">Intervene</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 italic">No low-performing data available yet.</p>
+            )}
+          </div>
+
+          {currentTerm === 'Term 3' && (
+            <div className="lg:col-span-3 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 border border-indigo-800/50 rounded-xl p-4">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h3 className="text-base font-bold text-indigo-300">
+                    🎓 Annual Class Distinction & Progression (End of Year)
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Overall performance & sequential trend across Sequence 1 to Sequence 6
+                  </p>
+                </div>
+                <span className="px-3 py-1 bg-indigo-900/60 border border-indigo-500/40 text-indigo-300 text-xs font-semibold rounded-full">
+                  Annual View
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="bg-slate-900/80 border border-indigo-500/30 rounded-lg p-3 flex flex-col justify-between">
+                  <div>
+                    <span className="text-xs text-indigo-400 font-semibold uppercase tracking-wider">
+                      Overall Annual Champion
+                    </span>
+                    <p className="text-base font-extrabold text-white mt-1.5">
+                      {annualAnalytics?.overallChampion?.fullName || 'N/A'}
+                    </p>
+                    <p className="text-xs text-slate-400 mt-0.5">Rank 1 • Full Year Cumulative</p>
+                  </div>
+                  <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-between">
+                    <span className="text-xs text-slate-400">Annual Average:</span>
+                    <span className="text-xl font-black text-emerald-400">
+                      {annualAnalytics?.overallChampion?.formattedAvg || '0.00'}/20
+                    </span>
+                  </div>
+                </div>
+
+                <div className="md:col-span-2 bg-slate-900/80 border border-indigo-500/30 rounded-lg p-3 flex flex-col justify-between">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs text-indigo-400 font-semibold uppercase tracking-wider">
+                      Sequential Average Trajectory (Seq 1 - Seq 6)
+                    </span>
+                    <span className="text-[10px] text-slate-400 font-medium">--- Passing Target: 10/20</span>
+                  </div>
+
+                  <div className="h-28 w-full flex items-end justify-between gap-2 pt-3 px-2 relative">
+                    <div className="absolute top-1/2 left-0 right-0 border-b border-dashed border-emerald-500/30 z-0"></div>
+
+                    {['Seq 1', 'Seq 2', 'Seq 3', 'Seq 4', 'Seq 5', 'Seq 6'].map((seq) => {
+                      const seqCol = SEQ_MAPPING[seq];
+                      let totalVal = 0;
+                      let markCount = 0;
+
+                      studentsWithMetrics.forEach((st) => {
+                        (st.marks || []).forEach((m) => {
+                          const raw = m[seqCol];
+                          if (raw !== undefined && raw !== null && raw !== '') {
+                            const val = parseFloat(raw);
+                            if (!isNaN(val)) {
+                              totalVal += val;
+                              markCount += 1;
+                            }
+                          }
+                        });
+                      });
+
+                      const seqAvg = markCount > 0 ? totalVal / markCount : 0;
+                      const displayAvg = seqAvg > 0 ? seqAvg.toFixed(1) : '-';
+                      const heightPercent = seqAvg > 0 ? Math.min((seqAvg / 20) * 100, 100) : 0;
+
+                      return (
+                        <div key={seq} className="flex-1 flex flex-col items-center gap-1 z-10 h-full justify-end">
+                          <span className="text-[10px] font-bold text-emerald-400">{displayAvg}</span>
+                          <div className="w-full bg-slate-800/80 rounded-t h-16 flex items-end">
+                            <div
+                              style={{ height: heightPercent + '%' }}
+                              className={
+                                'w-full rounded-t transition-all duration-500 ' +
+                                (seqAvg >= 10 ? 'bg-indigo-500' : seqAvg > 0 ? 'bg-amber-500' : 'bg-slate-700')
+                              }
+                            ></div>
+                          </div>
+                          <span className="text-[10px] text-slate-400 font-medium">{seq}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
           )}
         </div>
+      )}
 
-        {currentTerm === 'Term 3' && (
-          <div className="lg:col-span-3 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 border border-indigo-800/50 rounded-xl p-5 shadow-xl">
-            <div className="flex items-center justify-between mb-4">
-              <div>
-                <h3 className="text-lg font-bold text-indigo-300 flex items-center gap-2">
-                  🎓 Annual Class Distinction & Progression (End of Year)
-                </h3>
-                <p className="text-xs text-slate-400">
-                  Overall performance & sequential trend across Sequence 1 to Sequence 6
-                </p>
-              </div>
-              <span className="px-3 py-1 bg-indigo-900/60 border border-indigo-500/40 text-indigo-300 text-xs font-semibold rounded-full">
-                Annual View
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div className="bg-slate-900/80 border border-indigo-500/30 rounded-lg p-4 flex flex-col justify-between">
-                <div>
-                  <span className="text-xs text-indigo-400 font-semibold uppercase tracking-wider">
-                    Overall Annual Champion
-                  </span>
-                  <p className="text-lg font-extrabold text-white mt-2">
-                    {annualAnalytics?.overallChampion?.fullName || 'N/A'}
-                  </p>
-                  <p className="text-xs text-slate-400 mt-1">Rank 1 • Full Year Cumulative</p>
-                </div>
-                <div className="mt-3 pt-3 border-t border-slate-800/80 flex items-center justify-between">
-                  <span className="text-xs text-slate-400">Annual Average:</span>
-                  <span className="text-2xl font-black text-emerald-400">
-                    {annualAnalytics?.overallChampion?.formattedAvg || '0.00'}/20
-                  </span>
-                </div>
-              </div>
-
-              <div className="md:col-span-2 bg-slate-900/80 border border-indigo-500/30 rounded-lg p-4 flex flex-col justify-between">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs text-indigo-400 font-semibold uppercase tracking-wider">
-                    Sequential Average Trajectory (Seq 1 - Seq 6)
-                  </span>
-                  <span className="text-[10px] text-slate-400 font-medium">--- Passing Target: 10/20</span>
-                </div>
-
-                <div className="h-28 w-full flex items-end justify-between gap-2 pt-3 px-2 relative">
-                  <div className="absolute top-1/2 left-0 right-0 border-b border-dashed border-emerald-500/30 z-0"></div>
-
-                  {['Seq 1', 'Seq 2', 'Seq 3', 'Seq 4', 'Seq 5', 'Seq 6'].map((seq) => {
-                    const seqCol = SEQ_MAPPING[seq];
-                    let totalVal = 0;
-                    let markCount = 0;
-
-                    studentsWithMetrics.forEach((st) => {
-                      (st.marks || []).forEach((m) => {
-                        const raw = m[seqCol];
-                        if (raw !== undefined && raw !== null && raw !== '') {
-                          const val = parseFloat(raw);
-                          if (!isNaN(val)) {
-                            totalVal += val;
-                            markCount += 1;
-                          }
-                        }
-                      });
-                    });
-
-                    const seqAvg = markCount > 0 ? totalVal / markCount : 0;
-                    const displayAvg = seqAvg > 0 ? seqAvg.toFixed(1) : '-';
-                    const heightPercent = seqAvg > 0 ? Math.min((seqAvg / 20) * 100, 100) : 0;
-
-                    return (
-                      <div key={seq} className="flex-1 flex flex-col items-center gap-1 z-10 h-full justify-end">
-                        <span className="text-[10px] font-bold text-emerald-400">{displayAvg}</span>
-                        <div className="w-full bg-slate-800/80 rounded-t h-16 flex items-end">
-                          <div
-                            style={{ height: heightPercent + '%' }}
-                            className={
-                              'w-full rounded-t transition-all duration-500 ' +
-                              (seqAvg >= 10 ? 'bg-indigo-500' : seqAvg > 0 ? 'bg-amber-500' : 'bg-slate-700')
-                            }
-                          ></div>
-                        </div>
-                        <span className="text-[10px] text-slate-400 font-medium">{seq}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-        {/* Touch & Mobile Friendly PreMock / Mock Dashboard Overlay Modal */}
+      {/* Touch & Mobile Friendly PreMock / Mock Dashboard Overlay Modal */}
       {showMockModal && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4">
           <div className="relative w-full max-w-6xl h-[92vh] sm:h-[88vh] overflow-y-auto bg-slate-900 rounded-2xl border border-slate-700 shadow-2xl p-2 sm:p-6">
@@ -1143,7 +1194,6 @@ export default function TechnicalCommercialMarkSheet({
           </div>
         </div>
       )}
-      </div>
     </div>
   );
 }

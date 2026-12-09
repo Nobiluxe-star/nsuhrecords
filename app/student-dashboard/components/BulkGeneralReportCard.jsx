@@ -23,26 +23,48 @@ function getOrdinalTermWord(termNumber) {
   }
 }
 
+function getTermSequenceLabels(termStr) {
+  const num = Number(String(termStr || '1').replace(/[^0-9]/g, '')) || 1;
+  if (num === 2) return { firstLabel: 'Seq 3', secondLabel: 'Seq 4', termNum: 2 };
+  if (num === 3) return { firstLabel: 'Seq 5', secondLabel: 'Seq 6', termNum: 3 };
+  return { firstLabel: 'Seq 1', secondLabel: 'Seq 2', termNum: 1 };
+}
+
 function calculateGrade(score, isSixthForm) {
   if (score === undefined || score === null || isNaN(Number(score))) return '—';
-  const s = Number(score);
+  const pct = Number(score) * 5;
 
   if (isSixthForm) {
-    if (s >= 16.5) return 'A';
-    if (s >= 14) return 'B';
-    if (s >= 10) return 'C';
-    if (s >= 8)  return 'D';
-    if (s >= 6)  return 'E';
-    if (s >= 5)  return 'O';
+    if (pct >= 75) return 'A';
+    if (pct >= 65) return 'B';
+    if (pct >= 55) return 'C';
+    if (pct >= 45) return 'D';
+    if (pct >= 40) return 'E';
+    if (pct >= 30) return 'O';
     return 'F';
   } else {
-    if (s >= 16.5) return 'A';
-    if (s >= 14) return 'B';
-    if (s >= 10) return 'C';
-    if (s >= 8)  return 'D';
-    if (s >= 6)  return 'E';
+    if (pct >= 80) return 'A';
+    if (pct >= 61) return 'B';
+    if (pct >= 50) return 'C';
+    if (pct >= 40) return 'D';
+    if (pct >= 30) return 'E';
     return 'U';
   }
+}
+
+function isPassingGrade(grade, isSixthForm) {
+  if (!grade || grade === '—') return null;
+  if (isSixthForm) {
+    return ['A', 'B', 'C', 'D', 'E'].includes(grade);
+  }
+  return ['A', 'B', 'C'].includes(grade);
+}
+
+// 9/20 and above = blue rank for Ordinary Level; 8/20 (40% Grade E) and above = blue rank for Advanced Level
+function isPassingRankScore(score, isSixthForm) {
+  if (score === undefined || score === null || isNaN(Number(score))) return null;
+  const val = Number(score);
+  return isSixthForm ? val >= 8 : val >= 9;
 }
 
 function normalizeClass(cls) {
@@ -56,54 +78,44 @@ function parseValidMark(val) {
   return isNaN(num) ? NaN : num;
 }
 
-// ==============================================================================
-// INDEXEDDB HELPERS FOR OFFLINE CACHING
-// ==============================================================================
-const openReportsDB = () => {
-  return new Promise((resolve) => {
-    if (typeof window === 'undefined' || !('indexedDB' in window)) {
-      resolve(null);
-      return;
-    }
-    const request = window.indexedDB.open('ClassLogsBulkReportsDB', 1);
-    request.onupgradeneeded = (e) => {
-      const db = e.target.result;
-      if (!db.objectStoreNames.contains('bulk_reports')) {
-        db.createObjectStore('bulk_reports');
-      }
+function extractTermSequencesFromRow(match, termNum) {
+  if (!match) return { seq1: NaN, seq2: NaN };
+
+  if (termNum === 2) {
+    return {
+      seq1: parseValidMark(match.seq3_mark ?? match.sequence_3 ?? match.seq3 ?? match.seq_3),
+      seq2: parseValidMark(match.seq4_mark ?? match.sequence_4 ?? match.seq4 ?? match.seq_4)
     };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => resolve(null);
-  });
-};
-
-const getIDBCache = async (key) => {
-  try {
-    const db = await openReportsDB();
-    if (!db) return null;
-    return new Promise((resolve) => {
-      const tx = db.transaction('bulk_reports', 'readonly');
-      const store = tx.objectStore('bulk_reports');
-      const request = store.get(key);
-      request.onsuccess = () => resolve(request.result || null);
-      request.onerror = () => resolve(null);
-    });
-  } catch (e) {
-    return null;
   }
-};
-
-const setIDBCache = async (key, val) => {
-  try {
-    const db = await openReportsDB();
-    if (!db) return;
-    const tx = db.transaction('bulk_reports', 'readwrite');
-    const store = tx.objectStore('bulk_reports');
-    store.put(val, key);
-  } catch (e) {
-    // Silent catch
+  if (termNum === 3) {
+    return {
+      seq1: parseValidMark(match.seq5_mark ?? match.sequence_5 ?? match.seq5 ?? match.seq_5),
+      seq2: parseValidMark(match.seq6_mark ?? match.sequence_6 ?? match.seq6 ?? match.seq_6)
+    };
   }
-};
+  return {
+    seq1: parseValidMark(match.seq1_mark ?? match.sequence_1 ?? match.seq1 ?? match.seq_1),
+    seq2: parseValidMark(match.seq2_mark ?? match.sequence_2 ?? match.seq2 ?? match.seq_2)
+  };
+}
+
+function getScoreEntryValues(entry) {
+  if (entry === undefined || entry === null) {
+    return { seq1: NaN, seq2: NaN, termScore: NaN };
+  }
+  if (typeof entry === 'object') {
+    return {
+      seq1: parseValidMark(entry.seq1),
+      seq2: parseValidMark(entry.seq2),
+      termScore: parseValidMark(entry.termScore)
+    };
+  }
+  return {
+    seq1: NaN,
+    seq2: NaN,
+    termScore: parseValidMark(entry)
+  };
+}
 
 // Image to Base64 converter for CORS-safe Vector PDF Logo Support
 const getBase64ImageFromUrl = async (imageUrl) => {
@@ -159,6 +171,10 @@ export default function BulkGeneralReportCard({
   const [statusMessage, setStatusMessage] = useState('');
 
   const currentAcademicYear = useMemo(() => getCurrentAcademicYear(), []);
+  const { firstLabel: seqFirstLabel, secondLabel: seqSecondLabel, termNum: currentTermNum } = useMemo(
+    () => getTermSequenceLabels(selectedTerm),
+    [selectedTerm]
+  );
 
   const effectiveSchoolId = useMemo(() => {
     if (typeof window !== 'undefined') {
@@ -246,56 +262,37 @@ export default function BulkGeneralReportCard({
   }, [selectedClass]);
 
   // ==============================================================================
-  // HIGH-SPEED MASTER QUERY ENGINE (WITH LOCAL STORAGE & INDEXEDDB CACHING)
+  // LIVE MULTI-TENANT MASTER QUERY ENGINE (ALWAYS FRESH FROM SUPABASE)
   // ==============================================================================
   const fetchAndCalculateBulkData = useCallback(async () => {
     if (!isOpen || !effectiveSchoolId || !selectedClass) return;
 
-    const cacheKey = `bg_cache_${effectiveSchoolId}_${normalizeClass(selectedClass)}_${selectedTerm}_${selectedSeries}`;
-
-    if (typeof window !== 'undefined') {
-      let cachedData = null;
-      try {
-        cachedData = localStorage.getItem(cacheKey);
-      } catch (e) {
-        cachedData = null;
-      }
-      if (!cachedData) {
-        cachedData = await getIDBCache(cacheKey);
-      }
-      if (cachedData) {
-        try {
-          const parsed = typeof cachedData === 'string' ? JSON.parse(cachedData) : cachedData;
-          if (parsed.rawProcessedDataMap) {
-            setSchoolData(parsed.schoolData || {});
-            setStudentsList(parsed.studentsList || []);
-            setSubjectsList(parsed.subjectsList || []);
-            setRawProcessedDataMap(parsed.rawProcessedDataMap || {});
-            setIsLoading(false);
-          }
-        } catch (e) {
-          console.warn('Cache parsing error:', e);
-        }
-      } else {
-        setIsLoading(true);
-      }
-    }
+    setIsLoading(true);
 
     try {
       if (effectiveSchoolId) {
         await supabase.rpc('set_active_school', { school_id: effectiveSchoolId });
       }
 
+      const candidateIds = Array.from(
+        new Set(
+          [
+            effectiveSchoolId,
+            schoolInfo?.school_id,
+            schoolInfo?.id,
+            schoolInfo?.active_school_id
+          ].filter(Boolean)
+        )
+      );
+
       let studentQuery = supabase
         .from('students')
         .select('*')
         .eq('school_id', effectiveSchoolId);
 
-      let schoolQuery = supabase
-        .from('school_details')
-        .select('*')
-        .eq('school_id', effectiveSchoolId)
-        .maybeSingle();
+      let schoolQuery = candidateIds.length > 1
+        ? supabase.from('school_details').select('*').in('school_id', candidateIds).limit(1).maybeSingle()
+        : supabase.from('school_details').select('*').eq('school_id', effectiveSchoolId).maybeSingle();
 
       let coeffQuery = supabase
         .from('class_coefficients')
@@ -314,8 +311,22 @@ export default function BulkGeneralReportCard({
         teacherQuery
       ]);
 
-      const fetchedSchoolData = schoolRes.data || {};
-      setSchoolData(fetchedSchoolData);
+      let fetchedSchoolData = schoolRes.data || null;
+   const { data: assignedSchoolRow } = await supabase.from('assigned_schools').select('name').eq('school_id', effectiveSchoolId).maybeSingle();
+fetchedSchoolData = { ...(fetchedSchoolData || {}), name: assignedSchoolRow?.name || '' };
+
+      // Fallback by school_details.id if school_id column was stored under id
+      if (!fetchedSchoolData && candidateIds.length > 0) {
+        const { data: byIdData } = await supabase
+          .from('school_details')
+          .select('*')
+          .in('id', candidateIds)
+          .limit(1)
+          .maybeSingle();
+        if (byIdData) fetchedSchoolData = byIdData;
+      }
+
+      setSchoolData(fetchedSchoolData || {});
 
       const targetClassClean = normalizeClass(selectedClass);
 
@@ -453,6 +464,7 @@ export default function BulkGeneralReportCard({
       setSubjectsList(loadedSubjects);
 
       const termNumeric = selectedTerm.replace(/[^0-9]/g, '') || '1';
+      const termNumInt = Number(termNumeric) || 1;
 
       let marksQuery = supabase.from('marks').select('*').in('student_id', studentIds);
       if (effectiveSchoolId) marksQuery = marksQuery.eq('school_id', effectiveSchoolId);
@@ -478,7 +490,8 @@ export default function BulkGeneralReportCard({
       ]);
 
       const classMarksList = (marksRes.data || []).filter((m) => {
-        const mTerm = String(m.term || '').replace(/[^0-9]/g, '');
+        if (m.term === undefined || m.term === null || String(m.term).trim() === '') return true;
+        const mTerm = String(m.term).replace(/[^0-9]/g, '');
         return mTerm === String(termNumeric);
       });
 
@@ -505,10 +518,13 @@ export default function BulkGeneralReportCard({
             (m) => (m.subject_name || m.subject_code || '').toLowerCase().trim() === subKey
           );
           
+          let seq1 = NaN;
+          let seq2 = NaN;
           let scoreVal = NaN;
           if (match) {
-            const seq1 = parseValidMark(match.sequence_1 ?? match.seq1 ?? match.seq_1);
-            const seq2 = parseValidMark(match.sequence_2 ?? match.seq2 ?? match.seq_2);
+            const extracted = extractTermSequencesFromRow(match, termNumInt);
+            seq1 = extracted.seq1;
+            seq2 = extracted.seq2;
             
             const hasSeq1 = !isNaN(seq1);
             const hasSeq2 = !isNaN(seq2);
@@ -524,8 +540,12 @@ export default function BulkGeneralReportCard({
             }
           }
 
-          if (!isNaN(scoreVal)) {
-            scoreMap[subKey] = scoreVal;
+          if (!isNaN(scoreVal) || !isNaN(seq1) || !isNaN(seq2)) {
+            scoreMap[subKey] = {
+              seq1: !isNaN(seq1) ? seq1 : null,
+              seq2: !isNaN(seq2) ? seq2 : null,
+              termScore: !isNaN(scoreVal) ? scoreVal : null
+            };
           }
         });
 
@@ -564,35 +584,62 @@ export default function BulkGeneralReportCard({
       });
 
       setRawProcessedDataMap(baseStudentMap);
-
-      if (typeof window !== 'undefined') {
-        const payload = {
-          schoolData: fetchedSchoolData,
-          studentsList: filteredStudents,
-          subjectsList: loadedSubjects,
-          rawProcessedDataMap: baseStudentMap
-        };
-        setIDBCache(cacheKey, payload);
-        try {
-          localStorage.setItem(cacheKey, JSON.stringify(payload));
-        } catch (storageErr) {
-          // QuotaExceededError safely ignored because IndexedDB handles full payloads
-        }
-      }
-
+if (typeof window !== 'undefined') {
+  const cacheKey = `bg_cache_seqmark_${effectiveSchoolId}_${normalizeClass(selectedClass)}_${selectedSeries}_${selectedTerm}`;
+  const { name: _ignoredCachedName, ...cacheSafeSchoolData } = fetchedSchoolData || {};
+  const payload = {
+    schoolData: cacheSafeSchoolData,
+    studentsList: filteredStudents,
+    subjectsList: loadedSubjects,
+    rawProcessedDataMap: baseStudentMap
+  };
+  setIDBCache(cacheKey, payload);
+  try {
+    localStorage.setItem(cacheKey, JSON.stringify(payload));
+  } catch (storageErr) {
+    // QuotaExceededError safely ignored because IndexedDB handles full payloads
+  }
+}
     } catch (err) {
       console.error('Error in Bulk General Fetch:', err);
     } finally {
       setIsLoading(false);
     }
-  }, [isOpen, effectiveSchoolId, selectedClass, selectedSeries, selectedTerm]);
+  }, [isOpen, effectiveSchoolId, schoolInfo, selectedClass, selectedSeries, selectedTerm]);
 
   useEffect(() => {
     fetchAndCalculateBulkData();
   }, [fetchAndCalculateBulkData]);
 
+  // Real-time multi-tenant listener on school_details so any name/logo/motto change updates immediately
+  useEffect(() => {
+    if (!isOpen || !effectiveSchoolId) return;
+
+    const channel = supabase
+      .channel(`bulk-general-school-details-${effectiveSchoolId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'school_details',
+          filter: `school_id=eq.${effectiveSchoolId}`
+        },
+        (payload) => {
+          if (payload.new) {
+            setSchoolData(payload.new);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [isOpen, effectiveSchoolId]);
+
   // ==============================================================================
-  // DYNAMICALLY COMPUTED PER-STUDENT TOTAL COEFFICIENTS, AVERAGES & RANKS
+  // DYNAMICALLY COMPUTED PER-STUDENT TOTAL COEFFICIENTS, AVERAGES & TIE-AWARE RANKS
   // ==============================================================================
   const { processedDataMap, classAverage } = useMemo(() => {
     const computedMap = {};
@@ -615,8 +662,8 @@ export default function BulkGeneralReportCard({
       // Only subjects where a mark was entered (and not highlighted/hidden) count toward this student's totalCoef
       visibleSubjects.forEach((sub) => {
         const subKey = sub.subject_name.toLowerCase().trim();
-        const scoreVal = base.marksMap[subKey];
-        if (scoreVal !== undefined && scoreVal !== null && !isNaN(scoreVal)) {
+        const { termScore: scoreVal } = getScoreEntryValues(base.marksMap[subKey]);
+        if (!isNaN(scoreVal)) {
           hasMarks = true;
           totalPts += scoreVal * sub.coefficient;
           totalCoef += sub.coefficient;
@@ -625,7 +672,7 @@ export default function BulkGeneralReportCard({
 
       const termAvg = hasMarks && totalCoef > 0 ? totalPts / totalCoef : null;
       if (termAvg !== null) {
-        studentAverages.push({ studentId: sId, avg: termAvg });
+        studentAverages.push({ studentId: sId, avg: Number(termAvg.toFixed(2)) });
       }
 
       computedMap[sId] = {
@@ -645,10 +692,15 @@ export default function BulkGeneralReportCard({
       const totalAvgSum = studentAverages.reduce((sum, item) => sum + item.avg, 0);
       calculatedAvg = (totalAvgSum / studentAverages.length).toFixed(2);
 
+      // Tie-aware ranking: identical averages receive the exact same rank
       studentAverages.sort((a, b) => b.avg - a.avg);
+      let currentRank = 1;
       studentAverages.forEach((item, index) => {
+        if (index > 0 && item.avg < studentAverages[index - 1].avg) {
+          currentRank = index + 1;
+        }
         if (computedMap[item.studentId]) {
-          computedMap[item.studentId].rank = index + 1;
+          computedMap[item.studentId].rank = currentRank;
         }
       });
     }
@@ -661,16 +713,20 @@ export default function BulkGeneralReportCard({
         const hiddenList = hiddenSubjectsMap[st.id] || [];
         if (hiddenList.includes(subKey)) return;
 
-        const sVal = computedMap[st.id]?.marksMap[subKey];
-        if (sVal !== undefined && !isNaN(sVal)) {
-          subScores.push({ studentId: st.id, score: sVal });
+        const { termScore: sVal } = getScoreEntryValues(computedMap[st.id]?.marksMap[subKey]);
+        if (!isNaN(sVal)) {
+          subScores.push({ studentId: st.id, score: Number(sVal.toFixed(2)) });
         }
       });
 
       subScores.sort((a, b) => b.score - a.score);
+      let currentSubRank = 1;
       subScores.forEach((item, idx) => {
+        if (idx > 0 && item.score < subScores[idx - 1].score) {
+          currentSubRank = idx + 1;
+        }
         if (computedMap[item.studentId]) {
-          computedMap[item.studentId].subjectRanks[subKey] = idx + 1;
+          computedMap[item.studentId].subjectRanks[subKey] = currentSubRank;
         }
       });
     });
@@ -682,7 +738,12 @@ export default function BulkGeneralReportCard({
   // DIRECT VECTOR PDF ENGINE (WITH LOGO & BASE64 SUPPORT)
   // ==============================================================================
   const handleDownloadBulkPDF = async () => {
-    if (studentsList.length === 0) return;
+    const targetStudents =
+      viewMode === 'single'
+        ? (studentsList[currentIndex] ? [studentsList[currentIndex]] : [])
+        : studentsList;
+
+    if (targetStudents.length === 0) return;
 
     try {
       setIsProcessing(true);
@@ -700,11 +761,34 @@ export default function BulkGeneralReportCard({
       const logoUrl = schoolData.logo_url || schoolData.logo || schoolData.school_logo || schoolData.badge_url || schoolData.image_url || schoolInfo?.logo_url || schoolInfo?.logo || null;
       const base64Logo = logoUrl ? await getBase64ImageFromUrl(logoUrl) : null;
 
-      const schoolTitle = (schoolData.name || schoolData.institution_name || schoolInfo?.name || 'COLLEGE NAME').toUpperCase();
-      const regionText = schoolData.region ? `REGIONAL DELEGATION FOR SECONDARY EDUCATION FOR THE ${schoolData.region.toUpperCase()}` : 'REGIONAL DELEGATION FOR SECONDARY EDUCATION';
-      const mottoText = schoolData.motto || schoolInfo?.motto ? `Motto: "${schoolData.motto || schoolInfo?.motto}"` : '';
+      const rawSchoolName = String(schoolData.name || schoolData.institution_name || schoolInfo?.name || '').trim();
+      const schoolTitle = rawSchoolName ? rawSchoolName.toUpperCase() : '';
 
-      studentsList.forEach((student, index) => {
+      const rawRegion = String(schoolData.region || schoolInfo?.region || '').trim();
+      const regionText = rawRegion
+        ? `REGIONAL DELEGATION FOR SECONDARY EDUCATION FOR THE ${rawRegion.toUpperCase()}`
+        : '';
+
+      const rawDivision = String(schoolData.division || schoolData.subdivision || schoolInfo?.division || '')
+        .replace(/\bdivi+s?ion\b/gi, '')
+        .trim();
+      const divisionText = rawDivision
+        ? `DIVISIONAL DELEGATION FOR ${rawDivision.toUpperCase()}`
+        : '';
+
+      const rawPhone = String(schoolData.contact_line || schoolData.phone || schoolInfo?.phone || '').trim();
+      const rawEmail = String(schoolData.official_email || schoolData.email || schoolInfo?.email || '').trim();
+      const rawLocation = String(schoolData.address_location || schoolInfo?.address || '').trim();
+      const contactParts = [];
+      if (rawPhone) contactParts.push(`Tel: ${rawPhone}`);
+      if (rawEmail) contactParts.push(`Email: ${rawEmail}`);
+      if (rawLocation) contactParts.push(`Location: ${rawLocation}`);
+      const contactLineText = contactParts.join('  |  ');
+
+      const rawMotto = String(schoolData.motto || schoolInfo?.motto || '').trim();
+      const mottoText = rawMotto ? `Motto: "${rawMotto}"` : '';
+
+      targetStudents.forEach((student, index) => {
         if (index > 0) pdf.addPage('a4', 'portrait');
 
         const sId = student.id;
@@ -726,59 +810,81 @@ export default function BulkGeneralReportCard({
         const displayBalance = paidAmount > 0 ? `${balanceAmount.toLocaleString()} FCFA` : '—';
 
         // Header Box
+        const headerBoxHeight = divisionText ? 29 : 26;
         pdf.setDrawColor(203, 213, 225);
         pdf.setFillColor(248, 250, 252);
-        pdf.roundedRect(10, 8, 190, 26, 3, 3, 'FD');
+        pdf.roundedRect(10, 8, 190, headerBoxHeight, 3, 3, 'FD');
 
         if (base64Logo) {
           try {
-            pdf.addImage(base64Logo, 'PNG', 13, 10, 20, 22);
+            pdf.addImage(base64Logo, 'PNG', 13, 10, 20, headerBoxHeight - 4);
           } catch (imgErr) {
             console.warn('Could not embed logo image into PDF:', imgErr);
           }
         }
 
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(14);
-        pdf.setTextColor(30, 58, 138);
-        pdf.text(schoolTitle, 105, 14, { align: 'center' });
+        if (schoolTitle) {
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(14);
+          pdf.setTextColor(30, 58, 138);
+          pdf.text(schoolTitle, 105, 14, { align: 'center' });
+        }
 
         pdf.setFontSize(8.5);
         pdf.setFont('helvetica', 'normal');
         pdf.setTextColor(37, 99, 235);
         pdf.text(`Academic Year: ${currentAcademicYear}`, 105, 18.5, { align: 'center' });
 
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(8);
-        pdf.setTextColor(30, 58, 138);
-        pdf.text(regionText, 105, 22.5, { align: 'center' });
+        let nextHeaderY = 22.5;
+        if (regionText) {
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(8);
+          pdf.setTextColor(30, 58, 138);
+          pdf.text(regionText, 105, nextHeaderY, { align: 'center' });
+          nextHeaderY += 4;
+        }
 
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(8);
-        pdf.setTextColor(15, 23, 42);
-        pdf.text(`Tel: ${schoolData.contact_line || schoolData.phone || schoolInfo?.phone || '—'}  |  Email: ${schoolData.official_email || schoolData.email || schoolInfo?.email || '—'}  |  Location: ${schoolData.address_location || schoolInfo?.address || '—'}`, 105, 28, { align: 'center' });
+        if (divisionText) {
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(8);
+          pdf.setTextColor(30, 58, 138);
+          pdf.text(divisionText, 105, nextHeaderY, { align: 'center' });
+          nextHeaderY += 4;
+        }
+
+        if (contactLineText) {
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(8);
+          pdf.setTextColor(15, 23, 42);
+          pdf.text(contactLineText, 105, Math.max(nextHeaderY + 1, divisionText ? 31.5 : 28), { align: 'center' });
+        }
+
+        let currentY = 8 + headerBoxHeight + 2;
 
         if (mottoText) {
+          pdf.setDrawColor(191, 219, 254);
           pdf.setFillColor(239, 246, 255);
-          pdf.roundedRect(10, 36, 190, 6, 2, 2, 'F');
-          pdf.setFont('helvetica', 'italic');
-          pdf.setFontSize(8.5);
+          pdf.roundedRect(10, currentY, 190, 10, 2.5, 2.5, 'FD');
+          pdf.setFont('helvetica', 'bolditalic');
+          pdf.setFontSize(13);
           pdf.setTextColor(30, 58, 138);
-          pdf.text(mottoText, 105, 40, { align: 'center' });
+          pdf.text(mottoText, 105, currentY + 6.8, { align: 'center', maxWidth: 184 });
+          currentY += 12;
         }
 
         // Report Card Title
-        const titleY = mottoText ? 44 : 36;
+        const titleY = currentY;
+        pdf.setDrawColor(191, 219, 254);
         pdf.setFillColor(219, 234, 254);
-        pdf.roundedRect(10, titleY, 190, 7, 2, 2, 'F');
+        pdf.roundedRect(10, titleY, 190, 9, 2, 2, 'FD');
         pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(9.5);
-        pdf.setTextColor(15, 23, 42);
-        const termTitle = `ACADEMIC PERFORMANCE RECORD — ${getOrdinalTermWord(selectedTerm.replace(/[^0-9]/g, '') || 1).toUpperCase()}`;
-        pdf.text(termTitle, 105, titleY + 5, { align: 'center' });
+        pdf.setFontSize(12);
+        pdf.setTextColor(30, 58, 138);
+        const termTitle = `ACADEMIC PERFORMANCE RECORD — ${getOrdinalTermWord(currentTermNum).toUpperCase()}`;
+        pdf.text(termTitle, 105, titleY + 6.2, { align: 'center' });
 
         // Student Details Table
-        const studentInfoY = titleY + 9;
+        const studentInfoY = titleY + 11;
         autoTable(pdf, {
           startY: studentInfoY,
           margin: { left: 10, right: 10 },
@@ -805,10 +911,12 @@ export default function BulkGeneralReportCard({
         // Academic Marks Table
         const tableData = studentSubs.map((sub) => {
           const subKey = sub.subject_name.toLowerCase().trim();
-          const score = marksMap[subKey];
+          const { seq1, seq2, termScore: score } = getScoreEntryValues(marksMap[subKey]);
           const coef = Number(sub.coefficient || 1);
 
-          const isScoreValid = score !== undefined && score !== null && !isNaN(score);
+          const isSeq1Valid = !isNaN(seq1);
+          const isSeq2Valid = !isNaN(seq2);
+          const isScoreValid = !isNaN(score);
           const totalScoreVal = isScoreValid ? (score * coef).toFixed(1) : '—';
           const maxPossible = coef * 20;
 
@@ -818,6 +926,8 @@ export default function BulkGeneralReportCard({
           return [
             sub.subject_name,
             coef,
+            isSeq1Valid ? seq1 : '—',
+            isSeq2Valid ? seq2 : '—',
             isScoreValid ? score : '—',
             isScoreValid ? `${totalScoreVal} / ${maxPossible}` : '—',
             calculatedGrade,
@@ -829,28 +939,47 @@ export default function BulkGeneralReportCard({
         autoTable(pdf, {
           startY: pdf.lastAutoTable.finalY + 2,
           margin: { left: 10, right: 10 },
-          head: [['Subject Name', 'Coef', 'Score (/20)', 'Total Marks', 'Grade', 'Rank', 'Instructor']],
+          head: [['Subject Name', 'Coef', seqFirstLabel, seqSecondLabel, 'Term Score', 'Total Marks', 'Grade', 'Rank', 'Instructor']],
           body: tableData,
           theme: 'grid',
-          headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold', halign: 'center' },
-          bodyStyles: { fontSize: 8, cellPadding: 1.5 },
+          headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold', halign: 'center' },
+          bodyStyles: { fontSize: 7.5, cellPadding: 1.4 },
           columnStyles: {
             0: { fontStyle: 'bold', halign: 'left' },
             1: { halign: 'center' },
             2: { halign: 'center', fontStyle: 'bold' },
             3: { halign: 'center', fontStyle: 'bold' },
             4: { halign: 'center', fontStyle: 'bold' },
-            5: { halign: 'center', textColor: [30, 58, 138] },
-            6: { halign: 'left' }
+            5: { halign: 'center', fontStyle: 'bold' },
+            6: { halign: 'center', fontStyle: 'bold' },
+            7: { halign: 'center', fontStyle: 'bold' },
+            8: { halign: 'left' }
           },
           didParseCell: (data) => {
-            if (data.section === 'body' && (data.column.index === 2 || data.column.index === 3)) {
-              const rawScore = data.row.cells[2].raw;
-              if (typeof rawScore === 'number') {
-                if (rawScore >= 10) {
+            if (data.section === 'body') {
+              if ([2, 3, 4].includes(data.column.index)) {
+                const rawScore = data.cell.raw;
+                if (typeof rawScore === 'number') {
+                  data.cell.styles.textColor = rawScore >= 10 ? [29, 78, 216] : [220, 38, 38];
+                }
+              } else if (data.column.index === 5) {
+                const rawTermScore = data.row.cells[4].raw;
+                if (typeof rawTermScore === 'number') {
+                  data.cell.styles.textColor = rawTermScore >= 10 ? [29, 78, 216] : [220, 38, 38];
+                }
+              } else if (data.column.index === 6) {
+                const gradeVal = data.cell.raw;
+                const passGrade = isPassingGrade(gradeVal, isSixthForm);
+                if (passGrade === true) {
                   data.cell.styles.textColor = [29, 78, 216];
-                } else {
+                } else if (passGrade === false) {
                   data.cell.styles.textColor = [220, 38, 38];
+                }
+              } else if (data.column.index === 7) {
+                const rawTermScore = data.row.cells[4].raw;
+                if (typeof rawTermScore === 'number') {
+                  const rankPass = isPassingRankScore(rawTermScore, isSixthForm);
+                  data.cell.styles.textColor = rankPass ? [29, 78, 216] : [220, 38, 38];
                 }
               }
             }
@@ -868,7 +997,7 @@ export default function BulkGeneralReportCard({
 
         pdf.text('TOTAL POINTS', 25, summaryY + 2.8, { align: 'center' });
         pdf.text('TERM AVERAGE', 63, summaryY + 2.8, { align: 'center' });
-        pdf.text('CLASS RANK', 101, summaryY + 2.8, { align: 'center' });
+        pdf.text('STUDENT RANK', 101, summaryY + 2.8, { align: 'center' });
         pdf.text('CLASS AVG', 139, summaryY + 2.8, { align: 'center' });
         pdf.text('STATUS', 177, summaryY + 2.8, { align: 'center' });
 
@@ -881,8 +1010,17 @@ export default function BulkGeneralReportCard({
         pdf.setTextColor(252, 211, 77);
         pdf.text(stData.termAverage ? `${stData.termAverage} / 20` : '—', 63, summaryY + 7.2, { align: 'center' });
 
-        pdf.setTextColor(255, 255, 255);
+        const overallRankPass = stData.termAverage !== null ? isPassingRankScore(Number(stData.termAverage), isSixthForm) : null;
+        if (stData.rank && overallRankPass === true) {
+          pdf.setTextColor(147, 197, 253);
+        } else if (stData.rank && overallRankPass === false) {
+          pdf.setTextColor(248, 113, 113);
+        } else {
+          pdf.setTextColor(255, 255, 255);
+        }
         pdf.text(stData.rank ? getOrdinalSuffix(stData.rank) : '—', 101, summaryY + 7.2, { align: 'center' });
+
+        pdf.setTextColor(255, 255, 255);
         pdf.text(classAverage ? `${classAverage} / 20` : '—', 139, summaryY + 7.2, { align: 'center' });
 
         if (stData.termStatus === 'Passed') pdf.setTextColor(52, 211, 153);
@@ -934,7 +1072,12 @@ export default function BulkGeneralReportCard({
         pdf.text('Signature & Stamp', 160, sigY + 12, { align: 'center' });
       });
 
-      pdf.save(`${selectedClass.replace(/[^a-zA-Z0-9]/g, '_')}_${selectedTerm}_Report_Cards.pdf`);
+      const filePrefix =
+        viewMode === 'single' && targetStudents[0]
+          ? (targetStudents[0].fullName || targetStudents[0].full_name || targetStudents[0].name || 'Student').replace(/[^a-zA-Z0-9]/g, '_')
+          : selectedClass.replace(/[^a-zA-Z0-9]/g, '_');
+
+      pdf.save(`${filePrefix}_${selectedTerm}_Report_Card${viewMode === 'single' ? '' : 's'}.pdf`);
     } catch (err) {
       console.error('Error generating vector PDF:', err);
       alert('Failed to generate PDF file directly.');
@@ -971,6 +1114,16 @@ export default function BulkGeneralReportCard({
     const logoSrc = schoolData.logo_url || schoolData.logo || schoolData.school_logo || schoolData.badge_url || schoolData.image_url || schoolInfo?.logo_url || schoolInfo?.logo || null;
     const photoSrc = student.picture || student.photo_url || student.passport_photo || student.image || null;
 
+    const configuredSchoolName = String(schoolData.name || schoolData.institution_name || schoolInfo?.name || '').trim();
+    const configuredRegion = String(schoolData.region || schoolInfo?.region || '').trim();
+    const configuredDivision = String(schoolData.division || schoolData.subdivision || schoolInfo?.division || '').trim();
+    const configuredPhone = String(schoolData.contact_line || schoolData.phone || schoolInfo?.phone || '').trim();
+    const configuredEmail = String(schoolData.official_email || schoolData.email || schoolInfo?.email || '').trim();
+    const configuredLocation = String(schoolData.address_location || schoolInfo?.address || '').trim();
+    const configuredMotto = String(schoolData.motto || schoolInfo?.motto || '').trim();
+
+    const overallRankIsPass = stData.termAverage !== null ? isPassingRankScore(Number(stData.termAverage), isSixthForm) : null;
+
     return (
       <div
         key={sId || index}
@@ -1002,41 +1155,51 @@ export default function BulkGeneralReportCard({
 
           <div className="flex-1 w-full border border-slate-300 rounded-xl bg-white divide-y divide-slate-200 text-center">
             <div className="p-1">
-              <h1 className="text-base sm:text-xl font-black text-blue-800 uppercase tracking-tight break-words">
-                {schoolData.name || schoolData.institution_name || schoolInfo?.name || 'COLLEGE NAME'}
-              </h1>
+              {configuredSchoolName && (
+                <h1 className="text-base sm:text-xl font-black text-blue-800 uppercase tracking-tight break-words">
+                  {configuredSchoolName}
+                </h1>
+              )}
               <p className="text-[10px] sm:text-xs font-semibold text-blue-600">
                 Academic Year: {currentAcademicYear}
               </p>
             </div>
-            <div className="p-0.5 bg-blue-50/50">
-              <p className="text-[9px] sm:text-xs font-black text-blue-900 uppercase tracking-tight">
-                REGIONAL DELEGATION FOR SECONDARY EDUCATION
-                {schoolData.region && ` FOR THE ${schoolData.region.toUpperCase()}`}
-              </p>
-            </div>
-            <div className="p-1 flex justify-center items-center gap-x-2 sm:gap-x-4 text-[10px] sm:text-sm font-bold text-blue-950 flex-wrap">
-              <span>Tel: {schoolData.contact_line || schoolData.phone || schoolInfo?.phone || '—'}</span>
-              <span>Email: {schoolData.official_email || schoolData.email || schoolInfo?.email || '—'}</span>
-              {(schoolData.address_location || schoolInfo?.address) && (
-                <span>Location: {schoolData.address_location || schoolInfo?.address}</span>
-              )}
-            </div>
+            {(configuredRegion || configuredDivision) && (
+              <div className="p-0.5 bg-blue-50/50">
+                {configuredRegion && (
+                  <p className="text-[9px] sm:text-xs font-black text-blue-900 uppercase tracking-tight">
+                    REGIONAL DELEGATION FOR SECONDARY EDUCATION FOR THE {configuredRegion.toUpperCase()}
+                  </p>
+                )}
+                {configuredDivision && (
+                  <p className="text-[9px] sm:text-xs font-black text-blue-900 uppercase tracking-tight">
+                    DIVISIONAL DELEGATION FOR {configuredDivision.toUpperCase()}
+                  </p>
+                )}
+              </div>
+            )}
+            {(configuredPhone || configuredEmail || configuredLocation) && (
+              <div className="p-1 flex justify-center items-center gap-x-2 sm:gap-x-4 text-[10px] sm:text-sm font-bold text-blue-950 flex-wrap">
+                {configuredPhone && <span>Tel: {configuredPhone}</span>}
+                {configuredEmail && <span>Email: {configuredEmail}</span>}
+                {configuredLocation && <span>Location: {configuredLocation}</span>}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* MOTTO BANNER */}
-        {(schoolData.motto || schoolInfo?.motto) && (
-          <div className="p-1.5 bg-blue-100/50 border border-blue-200 rounded-xl text-center shadow-sm">
-            <p className="text-xs sm:text-sm font-serif italic font-extrabold text-blue-950 tracking-wide">
-              Motto: "{schoolData.motto || schoolInfo?.motto}"
+        {/* MOTTO BANNER (LARGE FULL-WIDTH) */}
+        {configuredMotto && (
+          <div className="w-full py-2.5 px-4 bg-blue-100/50 border border-blue-200 rounded-xl text-center shadow-sm">
+            <p className="text-base sm:text-xl font-serif italic font-extrabold text-blue-950 tracking-wide">
+              Motto: "{configuredMotto}"
             </p>
           </div>
         )}
 
-        <div className="p-1 bg-blue-100/50 border border-blue-200 rounded-xl text-center">
-          <h2 className="text-xs sm:text-sm font-serif font-black text-blue-950 tracking-wider uppercase">
-            ACADEMIC PERFORMANCE RECORD — {getOrdinalTermWord(selectedTerm.replace(/[^0-9]/g, '') || 1).toUpperCase()}
+        <div className="p-2 bg-blue-100/60 border border-blue-200 rounded-xl text-center shadow-sm">
+          <h2 className="text-sm sm:text-lg font-serif font-extrabold text-blue-900 tracking-wider uppercase">
+            ACADEMIC PERFORMANCE RECORD — {getOrdinalTermWord(currentTermNum).toUpperCase()}
           </h2>
         </div>
 
@@ -1072,12 +1235,14 @@ export default function BulkGeneralReportCard({
         </div>
 
         <div className="overflow-x-auto -mx-1 sm:mx-0">
-          <table className="w-full text-left text-[10px] border border-slate-300 rounded-lg overflow-hidden min-w-[580px] sm:min-w-full">
+          <table className="w-full text-left text-[10px] border border-slate-300 rounded-lg overflow-hidden min-w-[640px] sm:min-w-full">
             <thead className="bg-slate-900 text-white uppercase text-[8px] tracking-wider">
               <tr>
                 <th className="p-1">Subject Name</th>
                 <th className="p-1 text-center">Coef</th>
-                <th className="p-1 text-center">Score (/20)</th>
+                <th className="p-1 text-center">{seqFirstLabel}</th>
+                <th className="p-1 text-center">{seqSecondLabel}</th>
+                <th className="p-1 text-center">Term Score</th>
                 <th className="p-1 text-center">Total Marks</th>
                 <th className="p-1 text-center">Grade</th>
                 <th className="p-1 text-center">Rank</th>
@@ -1086,22 +1251,40 @@ export default function BulkGeneralReportCard({
             </thead>
             <tbody className="divide-y divide-slate-200 bg-white text-[10px]">
               {allStudentSubs.length === 0 ? (
-                <tr><td colSpan="7" className="p-2.5 text-center text-slate-400 italic">No subject coefficients configured for this series/class.</td></tr>
+                <tr><td colSpan="9" className="p-2.5 text-center text-slate-400 italic">No subject coefficients configured for this series/class.</td></tr>
               ) : (
                 allStudentSubs.map((sub, idx) => {
                   const subKey = sub.subject_name.toLowerCase().trim();
                   const isHighlightedHidden = hiddenList.includes(subKey);
-                  const score = marksMap[subKey];
+                  const { seq1, seq2, termScore: score } = getScoreEntryValues(marksMap[subKey]);
                   const coef = Number(sub.coefficient || 1);
 
-                  const isScoreValid = score !== undefined && score !== null && !isNaN(score);
+                  const isSeq1Valid = !isNaN(seq1);
+                  const isSeq2Valid = !isNaN(seq2);
+                  const isScoreValid = !isNaN(score);
                   const totalScoreVal = isScoreValid ? (score * coef).toFixed(1) : null;
                   const maxPossible = coef * 20;
 
+                  const seq1TextColor = isSeq1Valid ? (seq1 >= 10 ? 'text-blue-700 font-bold' : 'text-red-600 font-bold') : 'text-slate-400';
+                  const seq2TextColor = isSeq2Valid ? (seq2 >= 10 ? 'text-blue-700 font-bold' : 'text-red-600 font-bold') : 'text-slate-400';
                   const isPass = isScoreValid && score >= 10;
                   const scoreTextColor = isScoreValid ? (isPass ? 'text-blue-700 font-bold' : 'text-red-600 font-bold') : 'text-slate-400';
                   const calculatedGrade = isScoreValid ? calculateGrade(score, isSixthForm) : '—';
+                  const gradePass = isPassingGrade(calculatedGrade, isSixthForm);
+                  const gradeTextColor =
+                    gradePass === true
+                      ? 'text-blue-700 font-black'
+                      : gradePass === false
+                      ? 'text-red-600 font-black'
+                      : 'text-slate-800 font-black';
                   const rawRank = subjectRanks[subKey];
+                  const rankPass = isScoreValid ? isPassingRankScore(score, isSixthForm) : null;
+                  const rankTextColor =
+                    rankPass === true
+                      ? 'text-blue-700 font-bold'
+                      : rankPass === false
+                      ? 'text-red-600 font-bold'
+                      : 'text-blue-700 font-bold';
 
                   return (
                     <tr
@@ -1127,12 +1310,14 @@ export default function BulkGeneralReportCard({
                         )}
                       </td>
                       <td className="p-1 text-center font-bold">{coef}</td>
+                      <td className={`p-1 text-center ${seq1TextColor}`}>{isSeq1Valid ? seq1 : '—'}</td>
+                      <td className={`p-1 text-center ${seq2TextColor}`}>{isSeq2Valid ? seq2 : '—'}</td>
                       <td className={`p-1 text-center ${scoreTextColor}`}>{isScoreValid ? score : '—'}</td>
                       <td className={`p-1 text-center font-black ${scoreTextColor}`}>
                         {totalScoreVal !== null ? `${totalScoreVal} / ${maxPossible}` : '—'}
                       </td>
-                      <td className="p-1 text-center font-black text-slate-800">{calculatedGrade}</td>
-                      <td className="p-1 text-center font-bold text-blue-700">{rawRank ? getOrdinalSuffix(rawRank) : '—'}</td>
+                      <td className={`p-1 text-center ${gradeTextColor}`}>{calculatedGrade}</td>
+                      <td className={`p-1 text-center ${rankTextColor}`}>{rawRank ? getOrdinalSuffix(rawRank) : '—'}</td>
                       <td className="p-1 text-slate-600 truncate max-w-[100px]">{sub.instructor || '—'}</td>
                     </tr>
                   );
@@ -1145,7 +1330,20 @@ export default function BulkGeneralReportCard({
         <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 bg-blue-900 text-white p-2 rounded-xl text-center">
           <div><span className="text-[8px] text-blue-200 uppercase block font-semibold">Total Points</span><strong className="text-xs sm:text-sm">{stData.totalCoef > 0 ? `${stData.totalPoints?.toFixed(1)} / ${stData.totalCoef * 20}` : '—'}</strong></div>
           <div><span className="text-[8px] text-blue-200 uppercase block font-semibold">Term Average</span><strong className="text-xs sm:text-base font-black text-amber-300">{stData.termAverage ? `${stData.termAverage} / 20` : '—'}</strong></div>
-          <div><span className="text-[8px] text-blue-200 uppercase block font-semibold">Class Rank</span><strong className="text-xs sm:text-sm">{stData.rank ? getOrdinalSuffix(stData.rank) : '—'}</strong></div>
+          <div>
+            <span className="text-[8px] text-blue-200 uppercase block font-semibold">Student Rank</span>
+            <strong
+              className={`text-xs sm:text-sm font-extrabold ${
+                stData.rank && overallRankIsPass === true
+                  ? 'text-sky-300'
+                  : stData.rank && overallRankIsPass === false
+                  ? 'text-red-400'
+                  : 'text-white'
+              }`}
+            >
+              {stData.rank ? getOrdinalSuffix(stData.rank) : '—'}
+            </strong>
+          </div>
           <div><span className="text-[8px] text-blue-200 uppercase block font-semibold">Class Avg</span><strong className="text-xs sm:text-sm">{classAverage ? `${classAverage} / 20` : '—'}</strong></div>
           <div className="col-span-2 sm:col-span-1"><span className="text-[8px] text-blue-200 uppercase block font-semibold">Status</span><strong className={`text-xs sm:text-sm font-extrabold ${stData.termStatus === 'Passed' ? 'text-emerald-400' : stData.termStatus === 'Failed' ? 'text-red-400' : 'text-slate-300'}`}>{stData.termStatus || '—'}</strong></div>
         </div>
@@ -1182,7 +1380,7 @@ export default function BulkGeneralReportCard({
   };
 
   return (
-<div className="fixed inset-0 z-50 bg-slate-950/95 flex flex-col items-center justify-start overflow-y-auto p-2 sm:p-4 print:p-0 print:bg-white print:overflow-visible">      
+    <div className="fixed inset-0 z-50 bg-slate-950/95 flex flex-col items-center justify-start overflow-y-auto p-2 sm:p-4 print:p-0 print:bg-white print:overflow-visible">
       <style jsx global>{`
         @media print {
           body * {
@@ -1229,7 +1427,7 @@ export default function BulkGeneralReportCard({
 
       {/* TOOLBAR CONTROLS */}
       <div className="no-print w-full max-w-5xl bg-slate-900 border border-slate-700 rounded-2xl p-3 sm:p-4 mb-4 flex flex-wrap items-center justify-between gap-3 sm:gap-4 text-white sticky top-2 z-10 shadow-2xl">
-       <div>
+        <div>
           <h2 className="text-base sm:text-lg font-bold text-emerald-400 flex items-center gap-2">
             📄 Bulk General Education — <span className="text-white">{selectedClass}</span>
           </h2>
@@ -1332,11 +1530,15 @@ export default function BulkGeneralReportCard({
               disabled={isProcessing || studentsList.length === 0}
               onClick={handleDownloadBulkPDF}
               className="px-2 sm:px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold rounded-xl shadow transition-all flex items-center gap-1 shrink-0 disabled:opacity-50"
-              title="Download Vector PDF"
+              title={viewMode === 'single' ? 'Download Current Student PDF' : 'Download Full Class Vector PDF'}
             >
               <span className="text-sm">📥</span>
               <span className="hidden sm:inline">
-                {isProcessing ? statusMessage || 'Downloading...' : 'Download Vector PDF'}
+                {isProcessing
+                  ? statusMessage || 'Downloading...'
+                  : viewMode === 'single'
+                  ? 'Download Current PDF'
+                  : 'Download Vector PDF'}
               </span>
               <span className="inline sm:hidden">
                 {isProcessing ? '...' : 'PDF'}
@@ -1349,7 +1551,7 @@ export default function BulkGeneralReportCard({
               onClick={() => window.print()}
               className="px-3 sm:px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-1.5 disabled:opacity-50"
             >
-              <span>🖨️</span> Print Full Class
+              <span>🖨️</span> {viewMode === 'single' ? 'Print Card' : 'Print Full Class'}
             </button>
 
             <button

@@ -1,6 +1,15 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useCallback } from 'react';
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export default function ClassSubjectAllocationModal({
   isOpen,
@@ -103,40 +112,216 @@ export default function ClassSubjectAllocationModal({
       .filter((c) => c.subjects.length > 0);
   }, [groupedByClass, selectedClassFilter, searchTerm]);
 
+  // One-click PDF generator: renders ONE class per printed page (no blank PDF modal bug)
+  const handleDownloadOnePerPagePdf = useCallback(() => {
+    if (typeof window === 'undefined' || filteredClasses.length === 0) return;
+
+    const totalPages = filteredClasses.length;
+    const generatedDate = new Date().toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric'
+    });
+
+    const pagesHtml = filteredClasses
+      .map((clsBlock, pageIdx) => {
+        const isLastPage = pageIdx === totalPages - 1;
+        const rowsHtml = clsBlock.subjects
+          .map((sub, idx) => {
+            const isMulti = sub.teachersList.length > 1;
+            return `
+              <tr style="${isMulti ? 'background-color:#fffbeb;' : ''}">
+                <td style="text-align:center;color:#475569;font-family:monospace;">${idx + 1}</td>
+                <td style="font-weight:700;color:#0f172a;">${escapeHtml(sub.subject)}</td>
+                <td style="color:#475569;">${escapeHtml(sub.series || '—')}</td>
+                <td style="font-weight:600;color:#1e293b;">
+                  ${escapeHtml(sub.teachersList.join(', '))}
+                  ${
+                    isMulti
+                      ? `<span style="margin-left:6px;padding:1px 6px;background:#fde68a;color:#78350f;border-radius:4px;font-size:10px;font-weight:700;">${sub.teachersList.length} Teachers</span>`
+                      : ''
+                  }
+                </td>
+              </tr>`;
+          })
+          .join('');
+
+        return `
+          <section class="class-page" style="${isLastPage ? '' : 'page-break-after:always;break-after:page;'}">
+            <div class="doc-header">
+              <div>
+                <div class="school-title">${escapeHtml(schoolName)}</div>
+                <div class="doc-subtitle">CLASS SUBJECT ALLOCATION &amp; ASSIGNED TEACHERS SHEET</div>
+              </div>
+              <div class="meta-box">
+                <div><strong>Date:</strong> ${escapeHtml(generatedDate)}</div>
+                <div><strong>Page:</strong> ${pageIdx + 1} of ${totalPages}</div>
+              </div>
+            </div>
+
+            <div class="class-banner">
+              <span class="class-name">CLASS: ${escapeHtml(clsBlock.className)}</span>
+              <span class="subject-count">Allocated Subjects: <strong>${clsBlock.subjects.length}</strong></span>
+            </div>
+
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:42px;text-align:center;">#</th>
+                  <th>Subject Allocated</th>
+                  <th style="width:140px;">Series / Option</th>
+                  <th>Assigned Teacher(s)</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rowsHtml}
+              </tbody>
+            </table>
+
+            <div class="footer-sign">
+              <div>Class Master / Dean of Studies Signature: ___________________________</div>
+              <div>Principal Signature &amp; Stamp: ___________________________</div>
+            </div>
+          </section>`;
+      })
+      .join('');
+
+    const printWin = window.open('', '_blank', 'width=1024,height=768');
+    if (!printWin) {
+      alert('Please allow pop-ups in your browser to download the PDF.');
+      return;
+    }
+
+    printWin.document.write(`
+      <!DOCTYPE html>
+      <html>
+        <head>
+          <meta charset="utf-8" />
+          <title>${escapeHtml(schoolName)} - Assigned Subjects by Class</title>
+          <style>
+            @page {
+              size: A4 portrait;
+              margin: 14mm;
+            }
+            * {
+              box-sizing: border-box;
+              -webkit-print-color-adjust: exact !important;
+              print-color-adjust: exact !important;
+            }
+            body {
+              margin: 0;
+              padding: 0;
+              font-family: Arial, Helvetica, sans-serif;
+              color: #0f172a;
+              background: #ffffff;
+            }
+            .class-page {
+              width: 100%;
+              padding: 4px 0;
+            }
+            .doc-header {
+              display: flex;
+              justify-content: space-between;
+              align-items: flex-start;
+              border-bottom: 2px solid #0f172a;
+              padding-bottom: 10px;
+              margin-bottom: 14px;
+            }
+            .school-title {
+              font-size: 18px;
+              font-weight: 800;
+              text-transform: uppercase;
+              letter-spacing: 0.4px;
+            }
+            .doc-subtitle {
+              font-size: 11px;
+              color: #475569;
+              margin-top: 3px;
+              font-weight: 600;
+            }
+            .meta-box {
+              text-align: right;
+              font-size: 11px;
+              color: #334155;
+              line-height: 1.5;
+            }
+            .class-banner {
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              background: #0f172a;
+              color: #ffffff;
+              padding: 9px 14px;
+              border-radius: 6px;
+              margin-bottom: 10px;
+            }
+            .class-name {
+              font-size: 15px;
+              font-weight: 800;
+              text-transform: uppercase;
+              letter-spacing: 0.5px;
+            }
+            .subject-count {
+              font-size: 12px;
+              color: #e2e8f0;
+            }
+            table {
+              width: 100%;
+              border-collapse: collapse;
+              font-size: 12px;
+            }
+            th {
+              background: #f1f5f9;
+              color: #334155;
+              text-transform: uppercase;
+              font-size: 10px;
+              letter-spacing: 0.5px;
+              text-align: left;
+              padding: 8px 10px;
+              border: 1px solid #cbd5e1;
+            }
+            td {
+              padding: 7px 10px;
+              border: 1px solid #cbd5e1;
+              vertical-align: middle;
+            }
+            .footer-sign {
+              margin-top: 26px;
+              display: flex;
+              justify-content: space-between;
+              font-size: 11px;
+              color: #334155;
+            }
+          </style>
+        </head>
+        <body>
+          ${pagesHtml}
+          <script>
+            window.onload = function() {
+              setTimeout(function() {
+                window.focus();
+                window.print();
+              }, 150);
+            };
+          </script>
+        </body>
+      </html>
+    `);
+    printWin.document.close();
+  }, [filteredClasses, schoolName]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex flex-col items-center overflow-y-auto p-3 sm:p-6 print:p-0 print:bg-white">
-      <style jsx global>{`
-        @media print {
-          body * {
-            visibility: hidden;
-          }
-          .allocation-print-sheet,
-          .allocation-print-sheet * {
-            visibility: visible;
-          }
-          .allocation-print-sheet {
-            position: absolute;
-            left: 0;
-            top: 0;
-            width: 100%;
-            background: white !important;
-          }
-          .no-print {
-            display: none !important;
-          }
-        }
-      `}</style>
-
-      {/* TOP TOOLBAR (HIDDEN WHEN PRINTING) */}
-      <div className="no-print w-full max-w-5xl bg-slate-900 border border-slate-700 rounded-2xl p-3 sm:p-4 mb-4 flex flex-wrap items-center justify-between gap-3 text-white sticky top-2 z-10 shadow-2xl">
+    <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex flex-col items-center overflow-y-auto p-3 sm:p-6">
+      {/* TOP TOOLBAR */}
+      <div className="w-full max-w-5xl bg-slate-900 border border-slate-700 rounded-2xl p-3 sm:p-4 mb-4 flex flex-wrap items-center justify-between gap-3 text-white sticky top-2 z-10 shadow-2xl">
         <div>
           <h2 className="text-base sm:text-lg font-bold text-emerald-400">
             📋 Class-by-Class Assigned Subjects &amp; Teachers
           </h2>
           <p className="text-xs text-slate-400">
-            Showing <strong className="text-white">{filteredClasses.length}</strong> classes with allocated subjects
+            Showing <strong className="text-white">{filteredClasses.length}</strong> classes (1 class per PDF page)
           </p>
         </div>
 
@@ -164,16 +349,17 @@ export default function ClassSubjectAllocationModal({
 
           <button
             type="button"
-            onClick={() => window.print()}
-            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl shadow"
+            disabled={filteredClasses.length === 0}
+            onClick={handleDownloadOnePerPagePdf}
+            className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-xl shadow cursor-pointer"
           >
-            🖨️ Print Sheet
+            📄 Download PDF (1 Class / Page)
           </button>
 
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white font-bold rounded-xl"
+            className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white font-bold rounded-xl cursor-pointer"
           >
             Close
           </button>
@@ -181,7 +367,7 @@ export default function ClassSubjectAllocationModal({
       </div>
 
       {/* WHITE BACKGROUND SUMMARY SHEET */}
-      <div className="allocation-print-sheet w-full max-w-5xl bg-white text-slate-900 rounded-2xl shadow-2xl border border-slate-300 p-5 sm:p-8 space-y-6 print:shadow-none print:border-none print:rounded-none print:p-4">
+      <div className="w-full max-w-5xl bg-white text-slate-900 rounded-2xl shadow-2xl border border-slate-300 p-5 sm:p-8 space-y-6">
         <div className="border-b-2 border-slate-900 pb-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div>
             <h1 className="text-lg sm:text-xl font-black uppercase tracking-tight text-slate-900">
@@ -205,7 +391,7 @@ export default function ClassSubjectAllocationModal({
             {filteredClasses.map((clsBlock) => (
               <div
                 key={clsBlock.className}
-                className="border border-slate-300 rounded-xl overflow-hidden break-inside-avoid"
+                className="border border-slate-300 rounded-xl overflow-hidden"
               >
                 {/* Class Header Bar */}
                 <div className="bg-slate-900 text-white px-4 py-2 flex items-center justify-between">

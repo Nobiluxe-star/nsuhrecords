@@ -9,18 +9,24 @@ import { getCurrentAcademicYear } from '../../../lib/academicYear';
 
 // 1. Fetch marks for specific exam scope
 export async function fetchMockMarks({ schoolId, section, classLevels, examType }) {
-  if (!schoolId || !section || !classLevels || classLevels.length === 0) return [];
+  if (!schoolId || !section) return [];
 
   const currentYear = getCurrentAcademicYear();
+
+  const isPreMock = String(examType || '').toLowerCase().includes('pre');
+  const examTypeVariants = isPreMock
+    ? ['PRE_MOCK', 'Pre-Mock', 'PRE-MOCK', 'Pre_Mock']
+    : ['MOCK', 'Mock'];
 
   const { data, error } = await supabase
     .from('mockmarks')
     .select('*')
     .eq('school_id', schoolId)
     .eq('section', section)
-    .eq('exam_type', examType)
+    .in('exam_type', examTypeVariants)
     .eq('academic_year', currentYear)
-    .in('classLevel', classLevels);
+    .order('updated_at', { ascending: false })
+    .limit(10000);
 
   if (error) {
     console.error('Error fetching mock marks:', error.message);
@@ -85,6 +91,7 @@ export function subscribeToMockMarks({ schoolId, section, examType, onUpdate }) 
   if (!schoolId) return () => {};
 
   const channelName = `mockmarks_realtime_${schoolId}_${examType}`;
+  const isPreMockTarget = String(examType || '').toLowerCase().includes('pre');
 
   const subscription = supabase
     .channel(channelName)
@@ -97,7 +104,9 @@ export function subscribeToMockMarks({ schoolId, section, examType, onUpdate }) 
         filter: `school_id=eq.${schoolId}`
       },
       (payload) => {
-        if (payload.new && payload.new.section === section && payload.new.exam_type === examType) {
+        if (!payload.new) return;
+        const isPreMockIncoming = String(payload.new.exam_type || '').toLowerCase().includes('pre');
+        if (payload.new.section === section && isPreMockIncoming === isPreMockTarget) {
           onUpdate(payload.new);
         }
       }

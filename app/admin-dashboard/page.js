@@ -1644,7 +1644,12 @@ const [studentsRes, teachersRes, personnelRes] = await Promise.all([
       if (studentsRes.data) {
         const merged = [...pendingStudents, ...studentsRes.data.filter(s => !pendingStudents.some(p => p.unique_code === s.unique_code || p.id === s.id))];
         setStudentsList(merged);
-        localStorage.setItem(studentCacheKey, JSON.stringify(merged));
+       try {
+          const slimStudents = merged.map(({ picture, photo_url, photo, ...rest }) => rest);
+          localStorage.setItem(studentCacheKey, JSON.stringify(slimStudents));
+        } catch (storageErr) {
+          console.warn('Skipped student cache (quota full):', storageErr.message);
+        }
       } else {
         const cachedRaw = localStorage.getItem(studentCacheKey) || '[]';
         const cachedStudents = JSON.parse(cachedRaw);

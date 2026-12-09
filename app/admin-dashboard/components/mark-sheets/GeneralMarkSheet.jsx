@@ -9,6 +9,25 @@ import {
   GENERAL_SERIES_CATALOG 
 } from '../../page';
 
+function safeSetStorage(key, val) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(key, val);
+  } catch (e) {
+    // Prune stale report card / mark sheet caches if localStorage is full
+    try {
+      Object.keys(localStorage).forEach((k) => {
+        if (k.startsWith('bg_cache_') || k.startsWith('bc_cache_') || k.startsWith('bi_cache_') || k.startsWith('nsuh_marksheet_')) {
+          localStorage.removeItem(k);
+        }
+      });
+      localStorage.setItem(key, val);
+    } catch (_) {
+      // Safe fallback
+    }
+  }
+}
+
 export default function GeneralMarkSheet({
   activeSchool,
   classLevel,
@@ -42,7 +61,7 @@ export default function GeneralMarkSheet({
     return lvl.includes('sixth') || lvl.includes('l6') || lvl.includes('u6');
   }, [currentClassLevel]);
 
- const [currentSeries, setCurrentSeries] = useState(() => {
+  const [currentSeries, setCurrentSeries] = useState(() => {
     if (typeof window !== 'undefined') {
       const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}series`);
       if (saved !== null) return saved;
@@ -79,9 +98,9 @@ export default function GeneralMarkSheet({
   // Synchronize base filter state changes to localStorage
   useEffect(() => {
     if (typeof window !== 'undefined' && schoolId) {
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}class`, currentClassLevel);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}term`, currentTerm);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}series`, currentSeries);
+      safeSetStorage(`${STORAGE_KEY_PREFIX}class`, currentClassLevel);
+      safeSetStorage(`${STORAGE_KEY_PREFIX}term`, currentTerm);
+      safeSetStorage(`${STORAGE_KEY_PREFIX}series`, currentSeries);
     }
   }, [currentClassLevel, currentTerm, currentSeries, schoolId, STORAGE_KEY_PREFIX]);
 
@@ -124,13 +143,11 @@ export default function GeneralMarkSheet({
   };
 
   const loadMarkSheetData = useCallback(async () => {
-    // Strict Multi-tenancy Guard: Require active schoolId
     if (!schoolId || !currentClassLevel) {
       setSubjectsList([]);
       setStudentsData([]);
       return;
     }
-
 
     if (studentsData.length === 0) {
       setIsLoading(true);
@@ -144,15 +161,15 @@ export default function GeneralMarkSheet({
         .eq('school_id', schoolId)
         .eq('classLevel', currentClassLevel.trim());
 
-     if (isSixthForm && currentSeries && currentSeries !== 'ALL') {
-  coefQuery = coefQuery.eq('trades_series', currentSeries);
-} else if (!isSixthForm) {
-  coefQuery = coefQuery.or('trades_series.eq.N/A,trades_series.is.null');
-}
+      if (isSixthForm && currentSeries && currentSeries !== 'ALL') {
+        coefQuery = coefQuery.eq('trades_series', currentSeries);
+      } else if (!isSixthForm) {
+        coefQuery = coefQuery.or('trades_series.eq.N/A,trades_series.is.null');
+      }
+
       const { data: coefData, error: coefErr } = await coefQuery;
       if (coefErr) throw coefErr;
 
-      // Unpack JSONB subjects array cleanly
       let fetchedSubjects = [];
       if (coefData && coefData.length > 0 && coefData[0].subject_coefficients) {
         const rawSubs = coefData[0].subject_coefficients;
@@ -166,9 +183,9 @@ export default function GeneralMarkSheet({
       }));
 
       setSubjectsList(mappedSubjects);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}subjects_${currentClassLevel}_${currentSeries}`, JSON.stringify(mappedSubjects));
+      safeSetStorage(`${STORAGE_KEY_PREFIX}subjects_${currentClassLevel}_${currentSeries}`, JSON.stringify(mappedSubjects));
 
-      // 2. Fetch students (Strict Multi-tenancy filter by school_id)
+      // 2. Fetch students
       let studentQuery = supabase
         .from('students')
         .select('*')
@@ -182,7 +199,7 @@ export default function GeneralMarkSheet({
       const { data: students, error: studErr } = await studentQuery.order('fullName', { ascending: true });
       if (studErr) throw studErr;
 
-      // 3. Fetch marks (Strict Multi-tenancy filter by school_id & academic_year)
+      // 3. Fetch marks
       const studentIds = (students || []).map((s) => s.id);
       let marksData = [];
 
@@ -214,7 +231,7 @@ export default function GeneralMarkSheet({
       }));
 
       setStudentsData(structuredStudents);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}students_${currentClassLevel}_${currentSeries}_${currentTerm}`, JSON.stringify(structuredStudents));
+      safeSetStorage(`${STORAGE_KEY_PREFIX}students_${currentClassLevel}_${currentSeries}_${currentTerm}`, JSON.stringify(structuredStudents));
     } catch (err) {
       console.error('Error loading General Mark Sheet:', err);
     } finally {
@@ -278,9 +295,17 @@ export default function GeneralMarkSheet({
       return s;
     });
 
-    // Offline Read/Write Cache Persistence
     setStudentsData(updatedStudents);
-    localStorage.setItem(`${STORAGE_KEY_PREFIX}students_${currentClassLevel}_${currentSeries}_${currentTerm}`, JSON.stringify(updatedStudents));
+    safeSetStorage(`${STORAGE_KEY_PREFIX}students_${currentClassLevel}_${currentSeries}_${currentTerm}`, JSON.stringify(updatedStudents));
+
+    // Invalidate report card cache so Bulk Report Card immediately reflects 0
+    if (typeof window !== 'undefined') {
+      Object.keys(localStorage).forEach((k) => {
+        if (k.startsWith('bg_cache_') || k.startsWith('bc_cache_') || k.startsWith('bi_cache_')) {
+          localStorage.removeItem(k);
+        }
+      });
+    }
 
     try {
       await supabase.from('marks').upsert({
@@ -381,6 +406,7 @@ export default function GeneralMarkSheet({
         ...st,
         totalCoef,
         studentAvg,
+        numericAvg: studentAvg,
         formattedAvg: studentAvg !== null ? studentAvg.toFixed(2) : '-',
         status
       };
@@ -409,7 +435,6 @@ export default function GeneralMarkSheet({
     return computeClassStats();
   }, [filteredStudents, subjectsList, currentTerm]);
 
-  // Top 3 Students overall in Class
   const top3Students = useMemo(() => {
     const list = Array.isArray(studentsWithMetrics) ? studentsWithMetrics : [];
     return [...list]
@@ -466,7 +491,6 @@ export default function GeneralMarkSheet({
     return { overallChampion };
   }, [currentTerm, studentsWithMetrics]);
 
- // HTML-based Excel Exporter matching UI structure (2-level headers & summary rows)
   const exportToExcel = () => {
     try {
       if (!studentsWithMetrics || studentsWithMetrics.length === 0) {
@@ -479,7 +503,6 @@ export default function GeneralMarkSheet({
       const seqALabel = exportSeqA ? exportSeqA.toUpperCase() : 'SEQ A';
       const seqBLabel = exportSeqB ? exportSeqB.toUpperCase() : 'SEQ B';
 
-      // 1. Build Top Header Row
       let tableHtml = `
         <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
         <head><meta charset="UTF-8"></head>
@@ -492,7 +515,6 @@ export default function GeneralMarkSheet({
               <th rowspan="2">Matricule</th>
       `;
 
-      // Subject Headers (Colspan = 2 for sequence columns)
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code || '';
         const coef = sub.coefficient || 1;
@@ -508,24 +530,21 @@ export default function GeneralMarkSheet({
             <tr style="background-color: #1E293B; color: #10B981; font-weight: bold; text-align: center;">
       `;
 
-      // Sub-headers for Sequence marks
       subjectsList.forEach(() => {
         tableHtml += `<th>${seqALabel}</th><th>${seqBLabel}</th>`;
       });
 
       tableHtml += `</tr></thead><tbody>`;
 
-      // Structure to dynamically compute subject statistics
-      const subjectStats = {};
+      const expSubjectStats = {};
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code;
-        subjectStats[sName] = { total: 0, count: 0, passed: 0 };
+        expSubjectStats[sName] = { total: 0, count: 0, passed: 0 };
       });
 
       let classTotalAvg = 0;
       let validStudentCount = 0;
 
-      // 2. Build Student Data Rows
       studentsWithMetrics.forEach((st, idx) => {
         tableHtml += `<tr>`;
         tableHtml += `<td style="text-align: center;">${idx + 1}</td>`;
@@ -544,13 +563,12 @@ export default function GeneralMarkSheet({
           const markA = exportSeqA && mRecord[exportSeqA] !== undefined && mRecord[exportSeqA] !== null ? mRecord[exportSeqA] : '-';
           const markB = exportSeqB && mRecord[exportSeqB] !== undefined && mRecord[exportSeqB] !== null ? mRecord[exportSeqB] : '-';
 
-          // Track subject mark averages
           const subjAvg = calculateProRataSubjectMark(mRecord, exportSeqA, exportSeqB);
           if (subjAvg !== null && !isNaN(subjAvg)) {
-            subjectStats[sName].total += subjAvg;
-            subjectStats[sName].count += 1;
+            expSubjectStats[sName].total += subjAvg;
+            expSubjectStats[sName].count += 1;
             if (subjAvg >= 10) {
-              subjectStats[sName].passed += 1;
+              expSubjectStats[sName].passed += 1;
             }
           }
 
@@ -565,34 +583,30 @@ export default function GeneralMarkSheet({
         tableHtml += `</tr>`;
       });
 
-      // 3. Subject Summary Rows (Subject Average & % Passed)
-      // Row 1: Subject Average
       tableHtml += `<tr style="background-color: #0F172A; color: #10B981; font-weight: bold;">`;
       tableHtml += `<td colspan="3" style="text-align: right;">Subject Average</td>`;
 
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code;
-        const stats = subjectStats[sName];
+        const stats = expSubjectStats[sName];
         const avgDisplay = stats && stats.count > 0 ? (stats.total / stats.count).toFixed(2) : '-';
         tableHtml += `<td colspan="2" style="text-align: center;">${avgDisplay}</td>`;
       });
 
       tableHtml += `<td colspan="4"></td></tr>`;
 
-      // Row 2: % Passed (>= 10/20)
       tableHtml += `<tr style="background-color: #0F172A; color: #10B981; font-weight: bold;">`;
       tableHtml += `<td colspan="3" style="text-align: right;">% Passed (&ge;10/20)</td>`;
 
       subjectsList.forEach(sub => {
         const sName = sub.subject_name || sub.subject_code;
-        const stats = subjectStats[sName];
+        const stats = expSubjectStats[sName];
         const passPctDisplay = stats && stats.count > 0 ? `${((stats.passed / stats.count) * 100).toFixed(0)}%` : '-';
         tableHtml += `<td colspan="2" style="text-align: center;">${passPctDisplay}</td>`;
       });
 
       tableHtml += `<td colspan="4"></td></tr>`;
 
-      // 4. Overall Class Average Footer Row
       const overallClassAvgDisplay = validStudentCount > 0 ? (classTotalAvg / validStudentCount).toFixed(2) : '-';
       const totalColumns = 3 + (subjectsList.length * 2) + 4;
 
@@ -606,7 +620,6 @@ export default function GeneralMarkSheet({
 
       tableHtml += `</tbody></table></body></html>`;
 
-      // Download trigger using Blob
       const blob = new Blob([tableHtml], { type: 'application/vnd.ms-excel;charset=utf-8;' });
       const fileName = `MasterMarkSheet_${(currentClassLevel || 'Class').replace(/[^a-zA-Z0-9]/g, '_')}_${(currentTerm || 'Term').replace(/[^a-zA-Z0-9]/g, '_')}_${academicYear}.xls`;
 
@@ -630,10 +643,9 @@ export default function GeneralMarkSheet({
       alert(`Could not generate download: ${error.message}`);
     }
   };
+
   return (
     <div className="p-[#10B981] rounded-xl border border-gray-800 text-white space-y-4">
-      {/* Top Header Block matching the exact design layout */}
-      {/* Top Header Block */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-gray-800">
         <div>
           <h2 className="text-base sm:text-xl font-bold text-[#10B981]">General Education Master Mark Sheet</h2>
@@ -641,22 +653,20 @@ export default function GeneralMarkSheet({
             Class: <span className="text-white font-medium">{currentClassLevel}</span> | Term: <span className="text-white font-medium">{currentTerm}</span>
           </p>
         </div>
-      {/* PreMock / Mock Dashboard Launch Button */}
-  <button
-    type="button"
-    onClick={() => setShowMockModal(true)}
-    className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-sm shrink-0"
-  >
-    <span>🏆</span> PreMock / Mock Results
-  </button>
-        {/* Top-Right Badge & Action Button */}
+
+        <button
+          type="button"
+          onClick={() => setShowMockModal(true)}
+          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-sm shrink-0"
+        >
+          <span>🏆</span> PreMock / Mock Results
+        </button>
+
         <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto">
-          {/* Academic Year Badge */}
           <div className="px-2.5 py-1 bg-[#062019] border border-[#10B981] text-[#10B981] text-[11px] font-semibold rounded-md">
             Academic Year: {academicYear}
           </div>
 
-          {/* Download Excel Button */}
           <button
             type="button"
             onClick={exportToExcel}
@@ -667,9 +677,7 @@ export default function GeneralMarkSheet({
         </div>
       </div>
 
-      {/* Filter Controls Grid (Mobile Responsive) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2.5 pt-2">
-        {/* Term Selector */}
         <div>
           <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Term</label>
           <select
@@ -683,7 +691,6 @@ export default function GeneralMarkSheet({
           </select>
         </div>
 
-        {/* Class Selector */}
         <div>
           <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Class Level</label>
           <select
@@ -697,7 +704,6 @@ export default function GeneralMarkSheet({
           </select>
         </div>
 
-       {/* Series Selector */}
         <div>
           <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Series</label>
           <select
@@ -719,7 +725,6 @@ export default function GeneralMarkSheet({
           </select>
         </div>
 
-        {/* Search Input */}
         <div>
           <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">Search Student</label>
           <input
@@ -732,13 +737,13 @@ export default function GeneralMarkSheet({
         </div>
       </div>
 
-    {isLoading && studentsData.length === 0 ? (
-  <p className="text-gray-400 text-sm py-4">Loading mark sheet records...</p>
-) : (
-  <div className="overflow-x-auto touch-pan-x max-h-[600px] border border-gray-800 rounded-lg relative">
+      {isLoading && studentsData.length === 0 ? (
+        <p className="text-gray-400 text-sm py-4">Loading mark sheet records...</p>
+      ) : (
+        <div className="overflow-x-auto touch-pan-x max-h-[600px] border border-gray-800 rounded-lg relative">
 
-         {/* MOBILE-OPTIMIZED LANDSCAPE-FRIENDLY MARK ENTRY (FOREST GREEN & WHITE BEIGE) */}
-         <div className="block md:hidden overflow-x-auto bg-[#FDFBF7] -mx-4 w-[calc(100%+2rem)] border-y border-[#064e3b]">
+          {/* MOBILE-OPTIMIZED LANDSCAPE-FRIENDLY MARK ENTRY */}
+          <div className="block md:hidden overflow-x-auto bg-[#FDFBF7] -mx-4 w-[calc(100%+2rem)] border-y border-[#064e3b]">
             <div className="text-[10px] text-[#064e3b] font-bold pb-1.5 text-center border-b border-[#064e3b]/20 mb-2">
               💡 Rotate phone to landscape for optimal multi-student view
             </div>
@@ -848,16 +853,15 @@ export default function GeneralMarkSheet({
               </tfoot>
             </table>
           </div>
-           {/* DESKTOP MASTER MARK SHEET (FOREST GREEN & WHITE BEIGE THEME) */}
+
+          {/* DESKTOP MASTER MARK SHEET */}
           <table className="hidden md:table w-full text-left border-collapse text-xs bg-[#FDFBF7] text-slate-900 border-2 border-[#064e3b]">
-           <thead className="sticky top-0 bg-[#064e3b] text-[#FDFBF7] z-30 shadow-md">
+            <thead className="sticky top-0 bg-[#064e3b] text-[#FDFBF7] z-30 shadow-md">
               <tr className="bg-[#064e3b]">
-                {/* Fixed Sticky Headers */}
                 <th className="p-3 border-r border-b border-[#FDFBF7]/20 w-[40px] text-center sticky left-0 bg-[#064e3b] text-[#FDFBF7] z-30 font-bold">N°</th>
                 <th className="p-3 border-r border-b border-[#FDFBF7]/20 min-w-[180px] sticky left-[40px] bg-[#064e3b] text-[#FDFBF7] z-30 font-bold text-left">Student Name</th>
                 <th className="p-3 border-r border-b border-[#FDFBF7]/20 min-w-[110px] sticky left-[220px] bg-[#064e3b] text-[#FDFBF7] z-30 font-bold text-center">Matricule</th>
 
-                {/* Dynamic Subject Headers with Screenshot 2 Column Divider Box Styling */}
                 {subjectsList.map((sub, idx) => (
                   <th key={sub.id || sub.subject_code || sub.subject_name || `sub-${idx}`} className="p-3 border-r border-b border-[#FDFBF7]/20 text-center min-w-[120px] bg-[#064e3b]">
                     <div className="font-bold text-white text-xs tracking-wide">{sub.subject_name || sub.subject_code || `Subject ${idx + 1}`}</div>
@@ -900,7 +904,6 @@ export default function GeneralMarkSheet({
                       className={`${rowClass} transition-colors duration-150 cursor-pointer`}
                       onClick={() => setHighlightedRow(isHighlighted ? null : st.id)}
                     >
-                      {/* Sticky Identifiers */}
                       <td className={`p-2 border border-[#064e3b]/30 text-center text-slate-600 sticky left-0 ${stickyCellBg} z-20 font-mono text-[11px]`}>
                         {idx + 1}
                       </td>
@@ -911,7 +914,6 @@ export default function GeneralMarkSheet({
                         {st.uniqueCode}
                       </td>
 
-                      {/* Marks Input Cells */}
                       {subjectsList.map((sub, subIdx) => {
                         const sName = sub.subject_name || sub.subject_code;
                         const mRecord = st.marks?.find((m) => m.subject_name === sName) || {};
@@ -974,7 +976,6 @@ export default function GeneralMarkSheet({
                 })
               )}
             </tbody>
-            {/* Summary Footer Rows */}
             <tfoot className="bg-[#064e3b] font-bold text-[#FDFBF7] border-t-2 border-[#064e3b]">
               <tr>
                 <td colSpan={3} className="p-2 border border-[#064e3b] text-right text-emerald-100 sticky left-0 bg-[#064e3b] z-20">
@@ -1017,8 +1018,6 @@ export default function GeneralMarkSheet({
 
       {/* Analytics Container */}
       <div className="mt-8 grid grid-cols-1 lg:grid-cols-3 gap-6">
-
-        {/* Top 3 Students Podium */}
         <div className="lg:col-span-3 bg-gradient-to-r from-emerald-950/40 via-slate-900 to-emerald-950/40 border border-emerald-800/40 rounded-xl p-5 shadow-lg">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-md font-bold text-[#10B981] flex items-center gap-2">
@@ -1064,7 +1063,6 @@ export default function GeneralMarkSheet({
           </div>
         </div>
 
-        {/* Subject Champions Grid */}
         <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-md font-bold text-[#10B981] flex items-center gap-2">
@@ -1097,7 +1095,6 @@ export default function GeneralMarkSheet({
           </div>
         </div>
 
-        {/* Academic Risk Warnings */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-md font-bold text-amber-400 flex items-center gap-2">
@@ -1125,7 +1122,6 @@ export default function GeneralMarkSheet({
             )}
           </div>
 
-          {/* Annual Champion Highlight (Term 3 Only) */}
           {annualAnalytics?.overallChampion && (
             <div className="mt-4 pt-4 border-t border-slate-800">
               <span className="text-[10px] font-bold text-[#10B981] uppercase tracking-wider block mb-1">
@@ -1141,27 +1137,25 @@ export default function GeneralMarkSheet({
                 </span>
               </div>
             </div>
-          
           )}
         </div>
+      </div>
 
-      </div>
-        {/* Touch & Mobile Friendly PreMock / Mock Dashboard Overlay Modal */}
-{showMockModal && (
-  <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4">
-    <div className="relative w-full max-w-6xl h-[92vh] sm:h-[88vh] overflow-y-auto bg-slate-900 rounded-2xl border border-slate-700 shadow-2xl p-2 sm:p-6">
-      <div className="sticky top-0 z-50 flex justify-end pb-2 bg-slate-900/90 backdrop-blur-sm">
-        <button
-          onClick={() => setShowMockModal(false)}
-          className="text-slate-300 hover:text-white text-xs sm:text-sm font-bold bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700 shadow-md active:scale-95 transition"
-        >
-          ✕ Close Dashboard
-        </button>
-      </div>
-    {mockComponent}
-    </div>
-  </div>
-)}
+      {showMockModal && (
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4">
+          <div className="relative w-full max-w-6xl h-[92vh] sm:h-[88vh] overflow-y-auto bg-slate-900 rounded-2xl border border-slate-700 shadow-2xl p-2 sm:p-6">
+            <div className="sticky top-0 z-50 flex justify-end pb-2 bg-slate-900/90 backdrop-blur-sm">
+              <button
+                onClick={() => setShowMockModal(false)}
+                className="text-slate-300 hover:text-white text-xs sm:text-sm font-bold bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-700 shadow-md active:scale-95 transition"
+              >
+                ✕ Close Dashboard
+              </button>
+            </div>
+            {mockComponent}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
