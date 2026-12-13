@@ -1917,6 +1917,15 @@ const handleExportPDF = async (exportType = 'all') => {
       alert("No student records found for the current selection.");
       return;
     }
+  const sortedStudents = [...filteredData].sort((a, b) =>
+  String(a?.fullName || a?.fullname || a?.full_name || a?.name || '')
+    .trim()
+    .localeCompare(
+      String(b?.fullName || b?.fullname || b?.full_name || b?.name || '').trim(),
+      undefined,
+      { sensitivity: 'base' }
+    )
+);
 // 2. Resolve Active School Name (Supabase DB -> LocalStorage Fallback)
     let tenantSchoolName = "";
 
@@ -1998,7 +2007,7 @@ const academicYearVal = typeof getCurrentAcademicYear === 'function'
     // 3. Render Table
     if (exportType === 'classList') {
       const tableColumn = ["S/N", "Full Name", "Mark / Attendance", "Remarks / Signature"];
-      const tableRows = filteredData.map((stu, index) => [
+      const tableRows = sortedStudents.map((stu, index) => [
         index + 1,
         stu.fullName || stu.fullname || stu.full_name || '',
         "",
@@ -2020,7 +2029,7 @@ const academicYearVal = typeof getCurrentAcademicYear === 'function'
       });
     } else {
       const tableColumn = ["ID", "Full Name", "Section", "Class", "Trade/Series", "Gender", "Phone"];
-      const tableRows = filteredData.map((stu) => [
+      const tableRows = sortedStudents.map((stu) => [
         stu.unique_code || stu.id || '',
         stu.fullName || stu.fullname || stu.full_name || '',
         stu.section || '',

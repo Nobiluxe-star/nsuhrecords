@@ -176,7 +176,7 @@ export default function BulkTechnicalIndustrialReportCard({
   schoolInfo = {},
   onTrackChange = () => {}
 }) {
-  const [selectedClass, setSelectedClass] = useState(activeClass || 'First Year Industrial (Y1Ind)');
+ const [selectedClass, setSelectedClass] = useState(activeClass || 'First Year Industrial (Y1Ind)');
   const [selectedTrade, setSelectedTrade] = useState(
     activeTrade && !activeTrade.startsWith('Term') ? activeTrade : 'ALL'
   );
@@ -186,6 +186,7 @@ export default function BulkTechnicalIndustrialReportCard({
   const [selectedTrack, setSelectedTrack] = useState('industrial');
   const [viewMode, setViewMode] = useState('all');
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [hasRestoredSelection, setHasRestoredSelection] = useState(false);
 
   // Per-school, per-student highlighted (excluded from print) subjects state
   const [hiddenSubjectsMap, setHiddenSubjectsMap] = useState({});
@@ -224,6 +225,59 @@ export default function BulkTechnicalIndustrialReportCard({
     return `classlogs_ind_hidden_subjects_${effectiveSchoolId}_${selectedTerm}`;
   }, [effectiveSchoolId, selectedTerm]);
 
+  const lastSelectionKey = useMemo(() => {
+    const id = effectiveSchoolId || 'default';
+    return `last_bulk_ind_selection_${id}`;
+  }, [effectiveSchoolId]);
+
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return;
+    try {
+      const saved = localStorage.getItem(lastSelectionKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.selectedClass) setSelectedClass(parsed.selectedClass);
+        if (parsed.selectedTrade) setSelectedTrade(parsed.selectedTrade);
+        if (parsed.selectedTerm) setSelectedTerm(parsed.selectedTerm);
+        if (parsed.selectedTrack) setSelectedTrack(parsed.selectedTrack);
+        if (parsed.viewMode) setViewMode(parsed.viewMode);
+        if (typeof parsed.currentIndex === 'number') setCurrentIndex(parsed.currentIndex);
+      } else {
+        if (activeClass) setSelectedClass(activeClass);
+        if (activeTrade && !activeTrade.startsWith('Term')) {
+          setSelectedTrade(activeTrade);
+        } else {
+          setSelectedTrade('ALL');
+        }
+        if (activeTerm) setSelectedTerm(activeTerm);
+        else if (activeTrade && activeTrade.startsWith('Term')) setSelectedTerm(activeTrade);
+        setCurrentIndex(0);
+      }
+    } catch (e) {
+      // Safe fallback
+    } finally {
+      setHasRestoredSelection(true);
+    }
+  }, [isOpen, lastSelectionKey, activeClass, activeTrade, activeTerm]);
+
+  useEffect(() => {
+    if (!hasRestoredSelection || typeof window === 'undefined') return;
+    try {
+      localStorage.setItem(
+        lastSelectionKey,
+        JSON.stringify({
+          selectedClass,
+          selectedTrade,
+          selectedTerm,
+          selectedTrack,
+          viewMode,
+          currentIndex
+        })
+      );
+    } catch (e) {
+      // Safe fallback
+    }
+  }, [hasRestoredSelection, lastSelectionKey, selectedClass, selectedTrade, selectedTerm, selectedTrack, viewMode, currentIndex]);
   useEffect(() => {
     if (!hiddenStorageKey || typeof window === 'undefined') return;
     try {
@@ -262,20 +316,6 @@ export default function BulkTechnicalIndustrialReportCard({
     });
   }, [hiddenStorageKey]);
 
-  useEffect(() => {
-    if (isOpen) {
-      if (activeClass) setSelectedClass(activeClass);
-      if (activeTrade && !activeTrade.startsWith('Term')) {
-        setSelectedTrade(activeTrade);
-      } else {
-        setSelectedTrade('ALL');
-      }
-      if (activeTerm) setSelectedTerm(activeTerm);
-      else if (activeTrade && activeTrade.startsWith('Term')) setSelectedTerm(activeTrade);
-      setCurrentIndex(0);
-    }
-  }, [isOpen, activeClass, activeTrade, activeTerm]);
-
   const availableTrades = useMemo(() => {
     return ['ALL', ...(INDUSTRIAL_TRADE_SERIES || [])];
   }, []);
@@ -291,7 +331,7 @@ export default function BulkTechnicalIndustrialReportCard({
   // HIGH-SPEED TRADE-PRIORITIZED MASTER FETCH & CALCULATION ENGINE
   // ==============================================================================
   const fetchAndCalculateBulkData = useCallback(async () => {
-    if (!isOpen || !effectiveSchoolId || !selectedClass) return;
+   if (!isOpen || !hasRestoredSelection || !effectiveSchoolId || !selectedClass) return;
 
     const cacheKey = `bi_cache_seqmark_${effectiveSchoolId}_${normalizeClass(selectedClass)}_${selectedTrade}_${selectedTerm}`;
 
@@ -709,7 +749,7 @@ fetchedSchoolData.name = liveAssignedName !== null ? liveAssignedName : (fetched
     } finally {
       setIsLoading(false);
     }
-  }, [isOpen, effectiveSchoolId, selectedClass, selectedTrade, selectedTerm]);
+ }, [isOpen, hasRestoredSelection, effectiveSchoolId, selectedClass, selectedTrade, selectedTerm]);
 
   useEffect(() => {
     fetchAndCalculateBulkData();

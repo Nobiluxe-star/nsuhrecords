@@ -133,7 +133,51 @@ const getBase64ImageFromUrl = async (imageUrl) => {
     return null;
   }
 };
+const openGeneralReportsDB = () => {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      resolve(null);
+      return;
+    }
+    const request = window.indexedDB.open('ClassLogsBulkGeneralDB', 1);
+    request.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains('general_reports')) {
+        db.createObjectStore('general_reports');
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => resolve(null);
+  });
+};
 
+const getIDBCache = async (key) => {
+  try {
+    const db = await openGeneralReportsDB();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      const tx = db.transaction('general_reports', 'readonly');
+      const store = tx.objectStore('general_reports');
+      const request = store.get(key);
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => resolve(null);
+    });
+  } catch (e) {
+    return null;
+  }
+};
+
+const setIDBCache = async (key, val) => {
+  try {
+    const db = await openGeneralReportsDB();
+    if (!db) return;
+    const tx = db.transaction('general_reports', 'readwrite');
+    const store = tx.objectStore('general_reports');
+    store.put(val, key);
+  } catch (e) {
+    // Silent catch
+  }
+};
 export default function BulkGeneralReportCard({
   isOpen,
   onClose,
@@ -141,27 +185,16 @@ export default function BulkGeneralReportCard({
   activeTerm = 'Term 1',
   schoolInfo = {}
 }) {
-  const [selectedClass, setSelectedClass] = useState(activeClass);
-  const [selectedTerm, setSelectedTerm] = useState(activeTerm);
+
+  const [selectedClass, setSelectedClass] = useState(activeClass || '');
+  const [selectedTerm, setSelectedTerm] = useState(activeTerm || 'Term 1');
   const [selectedSeries, setSelectedSeries] = useState('ALL');
   const [viewMode, setViewMode] = useState('all');
   const [currentIndex, setCurrentIndex] = useState(0);
+  const [hasRestoredSelection, setHasRestoredSelection] = useState(false);
 
   // Per-school, per-student highlighted (excluded from print) subjects state
   const [hiddenSubjectsMap, setHiddenSubjectsMap] = useState({});
-
-  useEffect(() => {
-    if (activeClass) {
-      setSelectedClass(activeClass);
-    }
-  }, [activeClass]);
-
-  useEffect(() => {
-    if (activeTerm) {
-      setSelectedTerm(activeTerm);
-    }
-  }, [activeTerm]);
-
   const [studentsList, setStudentsList] = useState([]);
   const [subjectsList, setSubjectsList] = useState([]);
   const [rawProcessedDataMap, setRawProcessedDataMap] = useState({});
@@ -190,7 +223,57 @@ export default function BulkGeneralReportCard({
     }
     return schoolInfo?.school_id || schoolInfo?.id || schoolInfo?.active_school_id || '';
   }, [schoolInfo]);
+const lastSelectionKey = useMemo(() => {
+    const id = effectiveSchoolId || 'default';
+    return `last_bulk_gen_selection_${id}`;
+  }, [effectiveSchoolId]);
 
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return;
+    let restored = false;
+    try {
+      const saved = localStorage.getItem(lastSelectionKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.selectedClass) {
+          setSelectedClass(parsed.selectedClass);
+          restored = true;
+        }
+        if (parsed.selectedTerm) setSelectedTerm(parsed.selectedTerm);
+        if (parsed.selectedSeries) setSelectedSeries(parsed.selectedSeries);
+        if (parsed.viewMode) setViewMode(parsed.viewMode);
+        if (typeof parsed.currentIndex === 'number') setCurrentIndex(parsed.currentIndex);
+      }
+    } catch (e) {
+      // Safe fallback
+    }
+
+    if (!restored) {
+      if (activeClass) setSelectedClass(activeClass);
+      if (activeTerm) setSelectedTerm(activeTerm);
+      setSelectedSeries('ALL');
+      setCurrentIndex(0);
+    }
+    setHasRestoredSelection(true);
+  }, [isOpen, lastSelectionKey]);
+
+  useEffect(() => {
+    if (!hasRestoredSelection || typeof window === 'undefined') return;
+    try {
+      localStorage.setItem(
+        lastSelectionKey,
+        JSON.stringify({
+          selectedClass,
+          selectedTerm,
+          selectedSeries,
+          viewMode,
+          currentIndex
+        })
+      );
+    } catch (e) {
+      // Safe fallback
+    }
+  }, [hasRestoredSelection, lastSelectionKey, selectedClass, selectedTerm, selectedSeries, viewMode, currentIndex]);
   const hiddenStorageKey = useMemo(() => {
     if (!effectiveSchoolId || !selectedTerm) return null;
     return `classlogs_hidden_subjects_${effectiveSchoolId}_${selectedTerm}`;
@@ -265,7 +348,7 @@ export default function BulkGeneralReportCard({
   // LIVE MULTI-TENANT MASTER QUERY ENGINE (ALWAYS FRESH FROM SUPABASE)
   // ==============================================================================
   const fetchAndCalculateBulkData = useCallback(async () => {
-    if (!isOpen || !effectiveSchoolId || !selectedClass) return;
+    if (!isOpen || !hasRestoredSelection || !effectiveSchoolId || !selectedClass) return;
 
     setIsLoading(true);
 
@@ -605,7 +688,7 @@ if (typeof window !== 'undefined') {
     } finally {
       setIsLoading(false);
     }
-  }, [isOpen, effectiveSchoolId, schoolInfo, selectedClass, selectedSeries, selectedTerm]);
+  }, [isOpen, hasRestoredSelection, effectiveSchoolId, schoolInfo, selectedClass, selectedSeries, selectedTerm]);
 
   useEffect(() => {
     fetchAndCalculateBulkData();

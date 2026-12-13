@@ -26,7 +26,7 @@ const GENERAL_LOWER_DEFAULT_SUBJECTS = [
   { name: 'Chemistry', category: 'General Core Subjects', coefficient: 3 },
   { name: 'Physics', category: 'General Core Subjects', coefficient: 3 },
   { name: 'Literature in English', category: 'General Core Subjects', coefficient: 2 },
-  { name: 'Computer Science / ICT', category: 'General Core Subjects', coefficient: 2 },
+  { name: 'Computer Sciences', category: 'General Core Subjects', coefficient: 2 },
   { name: 'History', category: 'General Core Subjects', coefficient: 2 },
   { name: 'Citizenship Education', category: 'General Core Subjects', coefficient: 2 },
   { name: 'Sports & Physical Education', category: 'General Core Subjects', coefficient: 2 },
@@ -34,10 +34,16 @@ const GENERAL_LOWER_DEFAULT_SUBJECTS = [
 ];
 
 export default function SubjectCoefficientsManager({ activeSchool }) {
+  const storageKey = useMemo(() => {
+    const id = activeSchool?.id || (typeof window !== 'undefined' ? localStorage.getItem('active_school_id') : null) || 'default';
+    return `last_coeff_selection_${id}`;
+  }, [activeSchool?.id]);
+
   // Selection States
   const [selectedSection, setSelectedSection] = useState('General Education');
   const [selectedClass, setSelectedClass] = useState('Form 1A (F1A)');
   const [selectedTradeSeries, setSelectedTradeSeries] = useState('N/A');
+  const [isSelectionRestored, setIsSelectionRestored] = useState(false);
 
   // Active Subject List State
   const [assignedSubjects, setAssignedSubjects] = useState([]);
@@ -51,7 +57,8 @@ export default function SubjectCoefficientsManager({ activeSchool }) {
   const [customRows, setCustomRows] = useState([
     { name: '', category: 'General Core Subjects' }
   ]);
-const { masterSubjects } = useAcademicConfigs();
+  const { masterSubjects } = useAcademicConfigs();
+
   // Academic Config Modal State & Custom Dynamic Catalogs
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [customClasses, setCustomClasses] = useState({ general: [], commercial: [], industrial: [] });
@@ -64,6 +71,41 @@ const { masterSubjects } = useAcademicConfigs();
 
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState({ type: '', text: '' });
+
+  // Restore last viewed Section, Class & Trade/Series
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const saved = localStorage.getItem(storageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed.section) setSelectedSection(parsed.section);
+        if (parsed.classLevel) setSelectedClass(parsed.classLevel);
+        if (parsed.tradeSeries !== undefined) setSelectedTradeSeries(parsed.tradeSeries);
+      }
+    } catch (e) {
+      console.warn('Failed to restore last coefficient selection:', e);
+    } finally {
+      setIsSelectionRestored(true);
+    }
+  }, [storageKey]);
+
+  // Persist last viewed Section, Class & Trade/Series on change
+  useEffect(() => {
+    if (!isSelectionRestored || typeof window === 'undefined') return;
+    try {
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          section: selectedSection,
+          classLevel: selectedClass,
+          tradeSeries: selectedTradeSeries
+        })
+      );
+    } catch (e) {
+      console.warn('Failed to save last coefficient selection:', e);
+    }
+  }, [isSelectionRestored, storageKey, selectedSection, selectedClass, selectedTradeSeries]);
 
   // Resolve Active School ID with Fallbacks
   const resolveSchoolId = async () => {
@@ -128,10 +170,11 @@ const { masterSubjects } = useAcademicConfigs();
   }, [selectedSection, customClasses]);
 
   useEffect(() => {
+    if (!isSelectionRestored) return;
     if (availableClasses.length > 0 && !availableClasses.includes(selectedClass)) {
       handleClassChange(availableClasses[0]);
     }
-  }, [selectedSection, availableClasses]);
+  }, [isSelectionRestored, selectedSection, availableClasses, selectedClass]);
 
   const handleClassChange = (newClass) => {
     setSelectedClass(newClass);
@@ -158,11 +201,12 @@ const { masterSubjects } = useAcademicConfigs();
 
   // Load existing assigned subjects
   useEffect(() => {
+    if (!isSelectionRestored) return;
     fetchClassSubjects();
-  }, [selectedClass, selectedTradeSeries, selectedSection, activeSchool?.id]);
+  }, [isSelectionRestored, selectedClass, selectedTradeSeries, selectedSection, activeSchool?.id]);
 
   const fetchClassSubjects = async () => {
-    if (!selectedClass) return;
+    if (!isSelectionRestored || !selectedClass) return;
 
     if (isSeriesRequired && !selectedTradeSeries) {
       setAssignedSubjects([]);
@@ -251,7 +295,7 @@ const { masterSubjects } = useAcademicConfigs();
     const subjectName = e.target.value;
     if (!subjectName) return;
 
-  const fullSubject = masterSubjects.find(s => s.name === subjectName);
+    const fullSubject = masterSubjects.find(s => s.name === subjectName);
     const newEntry = {
       name: subjectName,
       category: fullSubject?.category || 'General Core Subjects',
@@ -295,12 +339,11 @@ const { masterSubjects } = useAcademicConfigs();
         return;
       }
 
-      // Persist permanently to single source of truth table with strict school_id, category, and section
       const payloads = validNewEntries.map(sub => ({
         school_id: schoolId,
         config_type: 'subject',
         section: selectedSection, 
-        category: sub.category,    // Captures the chosen category (General Core, Commercial, etc.)
+        category: sub.category,
         name: sub.name,
         created_at: new Date().toISOString()
       }));
@@ -308,7 +351,6 @@ const { masterSubjects } = useAcademicConfigs();
       const { error } = await supabase.from('school_academic_configs').insert(payloads);
       if (error) throw error;
 
-      // Append to active class assigned list as well for immediate usability
       const existingNames = new Set(assignedSubjects.map(s => s.name.toLowerCase().trim()));
       const filteredToAdd = validNewEntries.filter(s => !existingNames.has(s.name.toLowerCase().trim()));
 
@@ -440,14 +482,13 @@ const { masterSubjects } = useAcademicConfigs();
     const finalSeries = isSeriesRequired ? selectedTradeSeries : 'N/A';
     const cacheKey = `class_coeffs_${selectedSection}_${selectedClass}_${finalSeries}`;
 
-   try {
+    try {
       const schoolId = await resolveSchoolId();
 
       if (!schoolId) {
         throw new Error('Multitenancy Violation: Cannot save without an active School ID. Please select a valid school.');
       }
 
-      // Also ensure Dexie database instance is imported/available in scope
       const payload = {
         school_id: schoolId,
         academic_year: getCurrentAcademicYear(),
@@ -464,7 +505,6 @@ const { masterSubjects } = useAcademicConfigs();
         if (typeof db !== 'undefined' && db.class_coefficients) {
           await db.class_coefficients.put(payload);
 
-          // Queue UPDATE action for background sync
           await db.pendingSyncQueue.add({
             action_type: 'UPDATE',
             table_name: 'class_coefficients',
@@ -476,7 +516,6 @@ const { masterSubjects } = useAcademicConfigs();
         console.warn('Local coefficients save notice:', localErr);
       }
 
-      // Fallback cache for existing UI readers
       localStorage.setItem(cacheKey, JSON.stringify(assignedSubjects));
 
       // 2. BACKGROUND SYNC TO SUPABASE IF ONLINE
@@ -492,7 +531,6 @@ const { masterSubjects } = useAcademicConfigs();
         const { error } = await supabase.from('class_coefficients').insert([payload]);
         if (error) throw error;
 
-        // Clear offline queue item if remote save succeeded
         if (typeof db !== 'undefined' && db.pendingSyncQueue) {
           await db.pendingSyncQueue
             .where('table_name')
@@ -512,8 +550,7 @@ const { masterSubjects } = useAcademicConfigs();
 
   return (
     <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 text-white shadow-2xl">
-      {/* Header */}
-     {/* Header & Controls Block */}
+      {/* Header & Controls Block */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-6 gap-4 border-b border-gray-800 pb-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
