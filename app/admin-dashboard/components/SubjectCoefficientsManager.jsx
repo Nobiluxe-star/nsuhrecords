@@ -261,9 +261,9 @@ export default function SubjectCoefficientsManager({ activeSchool }) {
       } else {
         let defaultSubjects = [];
 
-        if (selectedSection === 'General Education' && !isSixthForm) {
+       if (selectedSection === 'General Education' && !isSixthForm) {
           defaultSubjects = [...GENERAL_LOWER_DEFAULT_SUBJECTS];
-        } else if (selectedTradeSeries && GENERAL_SERIES_CATALOG?.series) {
+        } else if (selectedSection === 'General Education' && selectedTradeSeries && GENERAL_SERIES_CATALOG?.series) {
           const artsSeries = GENERAL_SERIES_CATALOG.series.ARTS?.find(s => s.code === selectedTradeSeries);
           const sciSeries = GENERAL_SERIES_CATALOG.series.SCIENCE?.find(s => s.code === selectedTradeSeries);
           const found = artsSeries || sciSeries;

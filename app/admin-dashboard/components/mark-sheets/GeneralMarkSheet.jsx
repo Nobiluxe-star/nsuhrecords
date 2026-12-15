@@ -38,7 +38,7 @@ export default function GeneralMarkSheet({
   const schoolId = activeSchool?.id || activeSchool?.school_id || '';
   const academicYear = getCurrentAcademicYear();
   const [showMockModal, setShowMockModal] = useState(false);
-
+  const [isFullScreen, setIsFullScreen] = useState(false);
   // LocalStorage Key Helpers - Strict multi-tenant prefixing
   const STORAGE_KEY_PREFIX = `nsuh_marksheet_${schoolId}_`;
 
@@ -491,189 +491,351 @@ export default function GeneralMarkSheet({
     return { overallChampion };
   }, [currentTerm, studentsWithMetrics]);
 
-  const exportToExcel = () => {
+  const exportToExcel = async () => {
     try {
       if (!studentsWithMetrics || studentsWithMetrics.length === 0) {
-        alert('No data available in the current table to download.');
+        alert('No data available to generate the Class Council PDF.');
         return;
       }
 
-      const { seqA: exportSeqA, seqB: exportSeqB } = getSequenceFields(currentTerm);
+      const { default: jsPDF } = await import('jspdf');
+      const { default: autoTable } = await import('jspdf-autotable');
 
-      const seqALabel = exportSeqA ? exportSeqA.toUpperCase() : 'SEQ A';
-      const seqBLabel = exportSeqB ? exportSeqB.toUpperCase() : 'SEQ B';
+      const { seqA: expSeqA, seqB: expSeqB } = getSequenceFields(currentTerm);
+      const seqShortA = expSeqA ? `S${expSeqA.replace(/[^0-9]/g, '') || '1'}` : 'S1';
+      const seqShortB = expSeqB ? `S${expSeqB.replace(/[^0-9]/g, '') || '2'}` : 'S2';
 
-      let tableHtml = `
-        <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
-        <head><meta charset="UTF-8"></head>
-        <body>
-        <table border="1">
-          <thead>
-            <tr style="background-color: #0F172A; color: #FFFFFF; font-weight: bold;">
-              <th rowspan="2">N°</th>
-              <th rowspan="2">Student Name</th>
-              <th rowspan="2">Matricule</th>
-      `;
+      const doc = new jsPDF({
+        orientation: 'landscape',
+        unit: 'mm',
+        format: 'a4'
+      });
 
-      subjectsList.forEach(sub => {
+      const schoolName = (activeSchool?.name || activeSchool?.school_name || 'SCHOOL MASTER MARK SHEET').toUpperCase();
+      doc.setFontSize(10.5);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(6, 78, 59);
+      doc.text(`${schoolName} — CLASS COUNCIL MASTER MARK SHEET (A4)`, 10, 9);
+
+      doc.setFontSize(7.5);
+      doc.setFont('helvetica', 'normal');
+      doc.setTextColor(51, 65, 85);
+      doc.text(
+        `Class: ${currentClassLevel}  |  Series: ${currentSeries}  |  Term: ${currentTerm}  |  Year: ${academicYear}  |  Pass ≥ 10/20 (Blue) / Fail < 10/20 (Red)`,
+        10,
+        13.5
+      );
+
+      // Compact 2-tier header: stacked/shortened subject + coef on top, Seq1 & Seq2 underneath
+      const topHeader = [
+        { content: '#', rowSpan: 2, styles: { halign: 'center', valign: 'middle' } },
+        { content: 'Student Name', rowSpan: 2, styles: { halign: 'left', valign: 'middle' } },
+        { content: 'Matricule', rowSpan: 2, styles: { halign: 'center', valign: 'middle' } }
+      ];
+
+      const subHeaderRow = [];
+
+      subjectsList.forEach((sub) => {
         const sName = sub.subject_name || sub.subject_code || '';
         const coef = sub.coefficient || 1;
-        tableHtml += `<th colspan="2" style="text-align: center;">${sName}<br/><span style="font-size: 10px;">Coeff: ${coef}</span></th>`;
+        // Stack words vertically/compactly so narrow A4 columns stay tight and readable
+        const stackedTitle = sName
+          .split(/\s+/)
+          .map((w) => (w.length > 9 ? `${w.slice(0, 8)}.` : w))
+          .join('\n');
+
+        topHeader.push({
+          content: `${stackedTitle}\n(C:${coef})`,
+          colSpan: 2,
+          styles: { halign: 'center', valign: 'bottom', fontSize: 5.4, cellPadding: 0.5 }
+        });
+        subHeaderRow.push({ content: seqShortA, styles: { halign: 'center', fontSize: 5.5, cellPadding: 0.4 } });
+        subHeaderRow.push({ content: seqShortB, styles: { halign: 'center', fontSize: 5.5, cellPadding: 0.4 } });
       });
 
-      tableHtml += `
-              <th rowspan="2">Total Coeff</th>
-              <th rowspan="2">Student Avg</th>
-              <th rowspan="2">Rank</th>
-              <th rowspan="2">Status</th>
-            </tr>
-            <tr style="background-color: #1E293B; color: #10B981; font-weight: bold; text-align: center;">
-      `;
-
-      subjectsList.forEach(() => {
-        tableHtml += `<th>${seqALabel}</th><th>${seqBLabel}</th>`;
-      });
-
-      tableHtml += `</tr></thead><tbody>`;
+      topHeader.push(
+        { content: 'Avg', rowSpan: 2, styles: { halign: 'center', valign: 'middle', fontSize: 6.2 } },
+        { content: 'Rank', rowSpan: 2, styles: { halign: 'center', valign: 'middle', fontSize: 6.2 } },
+        { content: 'Stat', rowSpan: 2, styles: { halign: 'center', valign: 'middle', fontSize: 6.2 } }
+      );
 
       const expSubjectStats = {};
-      subjectsList.forEach(sub => {
+      subjectsList.forEach((sub) => {
         const sName = sub.subject_name || sub.subject_code;
         expSubjectStats[sName] = { total: 0, count: 0, passed: 0 };
       });
 
       let classTotalAvg = 0;
       let validStudentCount = 0;
+      let passedStudentCount = 0;
 
-      studentsWithMetrics.forEach((st, idx) => {
-        tableHtml += `<tr>`;
-        tableHtml += `<td style="text-align: center;">${idx + 1}</td>`;
-        tableHtml += `<td>${st.fullName || ''}</td>`;
-        tableHtml += `<td>${st.uniqueCode || ''}</td>`;
+      const bodyRows = studentsWithMetrics.map((st, idx) => {
+        const row = [
+          idx + 1,
+          st.fullName || '',
+          st.uniqueCode || ''
+        ];
 
-        if (st.numericAvg !== undefined && !isNaN(st.numericAvg)) {
+        if (st.numericAvg !== undefined && st.numericAvg !== null && !isNaN(st.numericAvg)) {
           classTotalAvg += parseFloat(st.numericAvg);
           validStudentCount++;
+          if (st.numericAvg >= 10) passedStudentCount++;
         }
 
-        subjectsList.forEach(sub => {
+        subjectsList.forEach((sub) => {
           const sName = sub.subject_name || sub.subject_code;
-          const mRecord = st.marks?.find(m => m.subject_name === sName) || {};
-          
-          const markA = exportSeqA && mRecord[exportSeqA] !== undefined && mRecord[exportSeqA] !== null ? mRecord[exportSeqA] : '-';
-          const markB = exportSeqB && mRecord[exportSeqB] !== undefined && mRecord[exportSeqB] !== null ? mRecord[exportSeqB] : '-';
+          const mRecord = st.marks?.find((m) => m.subject_name === sName) || {};
 
-          const subjAvg = calculateProRataSubjectMark(mRecord, exportSeqA, exportSeqB);
+          const rawA = expSeqA ? mRecord[expSeqA] : null;
+          const rawB = expSeqB ? mRecord[expSeqB] : null;
+          const vA = rawA !== undefined && rawA !== null && rawA !== '' ? Number(rawA) : '-';
+          const vB = rawB !== undefined && rawB !== null && rawB !== '' ? Number(rawB) : '-';
+
+          const subjAvg = calculateProRataSubjectMark(mRecord, expSeqA, expSeqB);
           if (subjAvg !== null && !isNaN(subjAvg)) {
             expSubjectStats[sName].total += subjAvg;
             expSubjectStats[sName].count += 1;
-            if (subjAvg >= 10) {
-              expSubjectStats[sName].passed += 1;
-            }
+            if (subjAvg >= 10) expSubjectStats[sName].passed += 1;
           }
 
-          tableHtml += `<td style="text-align: center;">${markA}</td>`;
-          tableHtml += `<td style="text-align: center;">${markB}</td>`;
+          row.push(vA, vB);
         });
 
-        tableHtml += `<td style="text-align: center;">${st.totalCoef ?? 0}</td>`;
-        tableHtml += `<td style="text-align: center; font-weight: bold;">${st.formattedAvg ?? '-'}</td>`;
-        tableHtml += `<td style="text-align: center;">${st.rank || '-'}</td>`;
-        tableHtml += `<td style="text-align: center;">${st.status || '-'}</td>`;
-        tableHtml += `</tr>`;
+        row.push(
+          st.formattedAvg ?? '-',
+          st.rank || '-',
+          st.status === 'Passed' ? 'P' : st.status === 'Failed' ? 'F' : '-'
+        );
+        return row;
       });
 
-      tableHtml += `<tr style="background-color: #0F172A; color: #10B981; font-weight: bold;">`;
-      tableHtml += `<td colspan="3" style="text-align: right;">Subject Average</td>`;
+      // Subject Average & % Passed rows for Class Council statistical analysis
+      const avgStatRow = [{ content: 'Subj Avg', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold' } }];
+      const passStatRow = [{ content: '% Pass ≥10', colSpan: 3, styles: { halign: 'right', fontStyle: 'bold' } }];
 
-      subjectsList.forEach(sub => {
+      subjectsList.forEach((sub) => {
         const sName = sub.subject_name || sub.subject_code;
         const stats = expSubjectStats[sName];
-        const avgDisplay = stats && stats.count > 0 ? (stats.total / stats.count).toFixed(2) : '-';
-        tableHtml += `<td colspan="2" style="text-align: center;">${avgDisplay}</td>`;
+        const avgNum = stats && stats.count > 0 ? stats.total / stats.count : null;
+        const passPct = stats && stats.count > 0 ? Math.round((stats.passed / stats.count) * 100) : null;
+
+        avgStatRow.push({
+          content: avgNum !== null ? avgNum.toFixed(1) : '-',
+          colSpan: 2,
+          styles: {
+            halign: 'center',
+            fontStyle: 'bold',
+            textColor: avgNum === null ? [100, 116, 139] : avgNum >= 10 ? [29, 78, 216] : [220, 38, 38]
+          }
+        });
+
+        passStatRow.push({
+          content: passPct !== null ? `${passPct}%` : '-',
+          colSpan: 2,
+          styles: {
+            halign: 'center',
+            fontStyle: 'bold',
+            textColor: passPct === null ? [100, 116, 139] : passPct >= 50 ? [4, 120, 87] : [220, 38, 38]
+          }
+        });
       });
 
-      tableHtml += `<td colspan="4"></td></tr>`;
+      avgStatRow.push({ content: '-', styles: { halign: 'center' } }, { content: '-', styles: { halign: 'center' } }, { content: '-', styles: { halign: 'center' } });
+      passStatRow.push({ content: '-', styles: { halign: 'center' } }, { content: '-', styles: { halign: 'center' } }, { content: '-', styles: { halign: 'center' } });
 
-      tableHtml += `<tr style="background-color: #0F172A; color: #10B981; font-weight: bold;">`;
-      tableHtml += `<td colspan="3" style="text-align: right;">% Passed (&ge;10/20)</td>`;
+      const allBodyRows = [
+        ...bodyRows,
+        { _isStat: true, cells: avgStatRow },
+        { _isStat: true, cells: passStatRow }
+      ];
 
-      subjectsList.forEach(sub => {
-        const sName = sub.subject_name || sub.subject_code;
-        const stats = expSubjectStats[sName];
-        const passPctDisplay = stats && stats.count > 0 ? `${((stats.passed / stats.count) * 100).toFixed(0)}%` : '-';
-        tableHtml += `<td colspan="2" style="text-align: center;">${passPctDisplay}</td>`;
-      });
+      const colCount = 3 + subjectsList.length * 2 + 3;
+      const availableWidth = 277; // A4 landscape (297mm) minus 10mm left/right margins
+      const fixedLeftRight = 5 + 31 + 17 + 10 + 10 + 8; // #, Name, Matricule, Avg, Rank, Stat
+      const subjectColWidth = subjectsList.length > 0
+        ? Math.max(4.5, (availableWidth - fixedLeftRight) / (subjectsList.length * 2))
+        : 7;
 
-      tableHtml += `<td colspan="4"></td></tr>`;
+      const columnStyles = {
+        0: { cellWidth: 5, halign: 'center' },
+        1: { cellWidth: 31, halign: 'left' },
+        2: { cellWidth: 17, halign: 'center' }
+      };
 
-      const overallClassAvgDisplay = validStudentCount > 0 ? (classTotalAvg / validStudentCount).toFixed(2) : '-';
-      const totalColumns = 3 + (subjectsList.length * 2) + 4;
-
-      tableHtml += `
-        <tr style="background-color: #062019; color: #10B981; font-weight: bold; font-size: 14px;">
-          <td colspan="${totalColumns}" style="text-align: center; padding: 8px;">
-            Overall Class Average: ${overallClassAvgDisplay} / 20
-          </td>
-        </tr>
-      `;
-
-      tableHtml += `</tbody></table></body></html>`;
-
-      const blob = new Blob([tableHtml], { type: 'application/vnd.ms-excel;charset=utf-8;' });
-      const fileName = `MasterMarkSheet_${(currentClassLevel || 'Class').replace(/[^a-zA-Z0-9]/g, '_')}_${(currentTerm || 'Term').replace(/[^a-zA-Z0-9]/g, '_')}_${academicYear}.xls`;
-
-      if (window.navigator && window.navigator.msSaveOrOpenBlob) {
-        window.navigator.msSaveOrOpenBlob(blob, fileName);
-      } else {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = fileName;
-        document.body.appendChild(link);
-        link.click();
-
-        setTimeout(() => {
-          document.body.removeChild(link);
-          URL.revokeObjectURL(url);
-        }, 200);
+      for (let i = 3; i < colCount - 3; i++) {
+        columnStyles[i] = { cellWidth: subjectColWidth, halign: 'center' };
       }
+
+      columnStyles[colCount - 3] = { cellWidth: 10, halign: 'center', fontStyle: 'bold' };
+      columnStyles[colCount - 2] = { cellWidth: 10, halign: 'center', fontStyle: 'bold' };
+      columnStyles[colCount - 1] = { cellWidth: 8, halign: 'center', fontStyle: 'bold' };
+
+      autoTable(doc, {
+        startY: 16,
+        margin: { left: 10, right: 10, bottom: 8 },
+        head: [topHeader, subHeaderRow],
+        body: bodyRows,
+        foot: [
+          avgStatRow.map((c) => c),
+          passStatRow.map((c) => c)
+        ],
+        theme: 'grid',
+        columnStyles,
+        styles: {
+          fontSize: 5.8,
+          cellPadding: 0.55,
+          overflow: 'linebreak',
+          lineColor: [148, 163, 184],
+          lineWidth: 0.12
+        },
+        headStyles: {
+          fillColor: [6, 78, 59],
+          textColor: [255, 255, 255],
+          fontStyle: 'bold'
+        },
+        footStyles: {
+          fillColor: [241, 245, 249],
+          textColor: [15, 23, 42],
+          fontSize: 5.8,
+          cellPadding: 0.6
+        },
+        didParseCell: (data) => {
+          if (data.section === 'body') {
+            const st = studentsWithMetrics[data.row.index];
+            // Subject mark columns (Seq A & Seq B)
+            if (data.column.index >= 3 && data.column.index < colCount - 3) {
+              const num = Number(data.cell.raw);
+              if (!isNaN(num) && data.cell.raw !== '' && data.cell.raw !== '-') {
+                data.cell.styles.textColor = num >= 10 ? [29, 78, 216] : [220, 38, 38];
+                data.cell.styles.fontStyle = 'bold';
+              }
+            }
+            // Student Avg column
+            if (data.column.index === colCount - 3 && st?.numericAvg !== null && st?.numericAvg !== undefined && !isNaN(st.numericAvg)) {
+              data.cell.styles.textColor = st.numericAvg >= 10 ? [29, 78, 216] : [220, 38, 38];
+            }
+            // Status column
+            if (data.column.index === colCount - 1) {
+              if (data.cell.raw === 'P') data.cell.styles.textColor = [4, 120, 87];
+              else if (data.cell.raw === 'F') data.cell.styles.textColor = [220, 38, 38];
+            }
+          }
+        }
+      });
+
+      // Best 5 & Last 5 Class Council Summary
+      const rankedValid = [...studentsWithMetrics]
+        .filter((s) => s.numericAvg !== null && !isNaN(s.numericAvg))
+        .sort((a, b) => b.numericAvg - a.numericAvg);
+
+      const bestFive = rankedValid.slice(0, 5);
+      const lastFive = rankedValid.length > 0 ? [...rankedValid].slice(-5).reverse() : [];
+      const overallPassRate = validStudentCount > 0 ? `${Math.round((passedStudentCount / validStudentCount) * 100)}%` : '-';
+
+      const summaryRows = [];
+      for (let i = 0; i < 5; i++) {
+        const top = bestFive[i];
+        const low = lastFive[i];
+        summaryRows.push([
+          top ? top.rank : '-',
+          top ? top.fullName : '-',
+          top ? top.formattedAvg : '-',
+          low ? low.rank : '-',
+          low ? low.fullName : '-',
+          low ? low.formattedAvg : '-'
+        ]);
+      }
+
+      const nextY = (doc.lastAutoTable?.finalY || 140) + 5;
+      if (nextY > 168) doc.addPage('a4', 'landscape');
+      const tableStartY = nextY > 168 ? 14 : nextY;
+
+      doc.setFontSize(8);
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(15, 23, 42);
+      doc.text(
+        `Class Avg: ${classAvg} / 20  |  Pass Rate: ${overallPassRate} (${passedStudentCount}/${validStudentCount} Passed)  |  Best 5 & Last 5`,
+        10,
+        tableStartY - 1.5
+      );
+
+      autoTable(doc, {
+        startY: tableStartY,
+        margin: { left: 10, right: 10 },
+        head: [
+          [
+            { content: 'BEST 5 STUDENTS', colSpan: 3, styles: { halign: 'center', fillColor: [6, 95, 70] } },
+            { content: 'LAST 5 STUDENTS (REMEDIAL)', colSpan: 3, styles: { halign: 'center', fillColor: [153, 27, 27] } }
+          ],
+          ['Rank', 'Student Name', 'Avg', 'Rank', 'Student Name', 'Avg']
+        ],
+        body: summaryRows,
+        theme: 'grid',
+        styles: { fontSize: 7, cellPadding: 1.2 },
+        headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], halign: 'center' },
+        didParseCell: (data) => {
+          if (data.section === 'body') {
+            if (data.column.index <= 2) {
+              data.cell.styles.textColor = [29, 78, 216];
+              data.cell.styles.fontStyle = 'bold';
+            } else if (data.column.index >= 3) {
+              data.cell.styles.textColor = [220, 38, 38];
+              data.cell.styles.fontStyle = 'bold';
+            }
+          }
+        }
+      });
+
+      const safeName = `${(currentClassLevel || 'Class').replace(/[^a-zA-Z0-9]/g, '_')}_${(currentTerm || 'Term').replace(/[^a-zA-Z0-9]/g, '_')}_ClassCouncil_A4.pdf`;
+      doc.save(safeName);
     } catch (error) {
-      console.error('Download execution error:', error);
-      alert(`Could not generate download: ${error.message}`);
+      console.error('PDF export error:', error);
+      alert(`Could not generate PDF: ${error.message}`);
     }
   };
 
   return (
-    <div className="p-[#10B981] rounded-xl border border-gray-800 text-white space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-gray-800">
-        <div>
-          <h2 className="text-base sm:text-xl font-bold text-[#10B981]">General Education Master Mark Sheet</h2>
-          <p className="text-xs text-gray-400 mt-0.5">
-            Class: <span className="text-white font-medium">{currentClassLevel}</span> | Term: <span className="text-white font-medium">{currentTerm}</span>
-          </p>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setShowMockModal(true)}
-          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-sm shrink-0"
-        >
-          <span>🏆</span> PreMock / Mock Results
-        </button>
-
-        <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto">
-          <div className="px-2.5 py-1 bg-[#062019] border border-[#10B981] text-[#10B981] text-[11px] font-semibold rounded-md">
-            Academic Year: {academicYear}
+   <div
+   className={
+     isFullScreen
+       ? 'fixed inset-0 z-50 w-screen h-[100dvh] bg-[#0B1120] text-white flex flex-col overflow-y-auto'
+       : 'rounded-xl border border-gray-800 text-white space-y-4'
+   }
+ >
+      <div className={`flex flex-col gap-2 ${isFullScreen ? 'p-2.5 bg-[#0F172A] border-b border-gray-800 shrink-0' : 'p-3 pb-2 border-b border-gray-800'}`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base sm:text-xl font-bold text-[#10B981]">General Education Master Mark Sheet</h2>
+            <p className="text-xs text-gray-400 mt-0.5">
+              Class: <span className="text-white font-medium">{currentClassLevel}</span> | Term: <span className="text-white font-medium">{currentTerm}</span> | <span className="text-[#10B981]">{academicYear}</span>
+            </p>
           </div>
 
-          <button
-            type="button"
-            onClick={exportToExcel}
-            className="px-3.5 py-1.5 bg-[#10B981] hover:bg-[#0ea5e9] text-black font-bold text-xs rounded-lg transition-colors flex items-center gap-1.5 shadow-sm shrink-0"
-          >
-            <span>📊</span> Download Excel
-          </button>
+          <div className="grid grid-cols-3 sm:flex items-center gap-1.5 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={() => setIsFullScreen((prev) => !prev)}
+              className="px-2 sm:px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 font-bold text-[11px] sm:text-xs rounded-lg transition-colors text-center truncate"
+            >
+              {isFullScreen ? '✕ Exit' : '⛶ Full Screen'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowMockModal(true)}
+              className="px-2 sm:px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] sm:text-xs rounded-lg transition-colors text-center truncate"
+            >
+              🏆 PreMock / Mock
+            </button>
+
+            <button
+              type="button"
+              onClick={exportToExcel}
+              className="px-2 sm:px-3.5 py-1.5 bg-[#10B981] hover:bg-[#0ea5e9] text-black font-bold text-[11px] sm:text-xs rounded-lg transition-colors text-center truncate"
+            >
+              📊 Excel
+            </button>
+          </div>
         </div>
       </div>
 
@@ -740,8 +902,13 @@ export default function GeneralMarkSheet({
       {isLoading && studentsData.length === 0 ? (
         <p className="text-gray-400 text-sm py-4">Loading mark sheet records...</p>
       ) : (
-        <div className="overflow-x-auto touch-pan-x max-h-[600px] border border-gray-800 rounded-lg relative">
-
+<div
+          className={
+            isFullScreen
+              ? 'flex-1 w-full min-h-[420px] overflow-auto overscroll-contain relative'
+              : 'overflow-x-auto touch-pan-x max-h-[600px] border border-gray-800 rounded-lg relative'
+          }
+        >
           {/* MOBILE-OPTIMIZED LANDSCAPE-FRIENDLY MARK ENTRY */}
           <div className="block md:hidden overflow-x-auto bg-[#FDFBF7] -mx-4 w-[calc(100%+2rem)] border-y border-[#064e3b]">
             <div className="text-[10px] text-[#064e3b] font-bold pb-1.5 text-center border-b border-[#064e3b]/20 mb-2">
