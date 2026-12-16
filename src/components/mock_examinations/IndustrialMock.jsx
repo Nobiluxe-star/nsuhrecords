@@ -583,6 +583,8 @@ export default function TechnicalMock({
   const [viewMode, setViewMode] = useState('compiled'); // 'compiled' or 'grid'
   const [pdfPaperSize, setPdfPaperSize] = useState('a4'); // 'a4' | 'a3'
   const [showMinsecPreview, setShowMinsecPreview] = useState(false);
+  const [showBroadMarksheetPreview, setShowBroadMarksheetPreview] = useState(false);
+  const [isExportingIndustrialBroadSheet, setIsExportingIndustrialBroadSheet] = useState(false);
 
   const [dbStudents, setDbStudents] = useState([]);
   const [coeffRows, setCoeffRows] = useState([]);
@@ -727,15 +729,52 @@ export default function TechnicalMock({
     };
   }, [requestedSchoolIds, userId]);
 
-  const schoolDisplayName = useMemo(() => {
-    return (
-      tenantDetails?.name ||
-      schoolDetails?.name ||
-      schoolDetails?.school_name ||
-      (typeof window !== 'undefined' && window.localStorage.getItem('school_name')) ||
-      'Technical Examination Board'
-    );
+ const [idbSchoolName, setIdbSchoolName] = useState('');
+
+  useEffect(() => {
+    if (!effectiveSchoolId) return;
+    let active = true;
+    const schoolNameKey = `cl_techind_v4_school_name_${effectiveSchoolId}`;
+
+    (async () => {
+      const cachedName = await idbGet(schoolNameKey);
+      if (!active) return;
+      if (typeof cachedName === 'string' && cachedName.trim()) {
+        setIdbSchoolName(cachedName.trim());
+      } else {
+        setIdbSchoolName('');
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [effectiveSchoolId]);
+
+  const resolvedSupabaseSchoolName = useMemo(() => {
+    const fromTenant = String(tenantDetails?.name || '').trim();
+    if (fromTenant) return fromTenant;
+
+    const fromProp = String(
+      schoolDetails?.name || schoolDetails?.school_name || ''
+    ).trim();
+    if (fromProp) return fromProp;
+
+    return '';
   }, [tenantDetails, schoolDetails]);
+
+  useEffect(() => {
+    if (!effectiveSchoolId || !resolvedSupabaseSchoolName) return;
+    const schoolNameKey = `cl_techind_v4_school_name_${effectiveSchoolId}`;
+    setIdbSchoolName(resolvedSupabaseSchoolName);
+    idbSet(schoolNameKey, resolvedSupabaseSchoolName);
+  }, [effectiveSchoolId, resolvedSupabaseSchoolName]);
+
+  const schoolDisplayName = useMemo(() => {
+    if (resolvedSupabaseSchoolName) return resolvedSupabaseSchoolName;
+    if (idbSchoolName) return idbSchoolName;
+    return 'Technical Examination Board';
+  }, [resolvedSupabaseSchoolName, idbSchoolName]);
 
   // Build class level options strictly from TECHNICAL_INDUSTRIAL_CATALOG (NEVER Commercial or Grammar)
   const levelOptions = useMemo(() => {
@@ -2393,7 +2432,100 @@ export default function TechnicalMock({
     groupedByTrade,
     activeLevelOption
   ]);
+const handleOneClickSpreadsheetDownload = useCallback(() => {
+    setIsExportingIndustrialBroadSheet(true);
+    try {
+      const pageLabel = pdfPaperSize === 'a3' ? 'A3' : 'A4';
+      const headerCells = [
+        '<th>#</th>',
+        '<th>Candidate Name</th>',
+        '<th>Matricule</th>',
+        '<th>Specialty</th>',
+        ...allocatedSubjects.map((s) => `<th>${s.name}</th>`),
+        '<th>Passed</th>',
+        '<th>Verdict</th>'
+      ].join('');
 
+      const bodyRows = rankedCandidates
+        .map((stu, idx) => {
+          const markCells = allocatedSubjects
+            .map((subj) => {
+              const rec = marksData[`${stu.id}_${subj.name}`];
+              if (!rec || rec.mark_100 === '' || rec.mark_100 === undefined || rec.mark_100 === null) {
+                return '<td style="text-align:center;color:#64748b;">-</td>';
+              }
+              const numMark = Number(rec.mark_100);
+              const grade = resolveIndustrialGrade(numMark, isAdvanced);
+              const passedSub = checkIndustrialPassing(grade, isAdvanced);
+              const color = passedSub ? '#1d4ed8' : '#dc2626';
+              return `<td style="text-align:center;font-weight:700;color:${color};">${numMark} (${grade})</td>`;
+            })
+            .join('');
+
+          const verdictColor = stu.isPassed ? '#1d4ed8' : '#dc2626';
+          const verdictText = stu.isPassed
+            ? 'PASSED SPECIALTY'
+            : stu.numPassed > 0
+            ? `SUBJ (${stu.numPassed})`
+            : 'FAILED';
+
+          return `
+            <tr>
+              <td style="text-align:center;">${idx + 1}</td>
+              <td>${stu.name || ''}</td>
+              <td>${stu.matriculeDisplay || ''}</td>
+              <td>${stu.minsecSpecialtyCode || stu.studentTrade || ''}</td>
+              ${markCells}
+              <td style="text-align:center;font-weight:700;color:${verdictColor};">${stu.numPassed}</td>
+              <td style="text-align:center;font-weight:700;color:${verdictColor};">${verdictText}</td>
+            </tr>
+          `;
+        })
+        .join('');
+
+      const html = `
+        <html>
+          <head><meta charset="utf-8" /></head>
+          <body>
+            <h3>${String(schoolDisplayName || 'School').toUpperCase()} — ${activeLevelTitle} (${pageLabel})</h3>
+            <table border="1" cellspacing="0" cellpadding="6">
+              <thead><tr style="background:#1e1b4b;color:#fde68a;">${headerCells}</tr></thead>
+              <tbody>${bodyRows}</tbody>
+            </table>
+          </body>
+        </html>
+      `;
+
+      const blob = new Blob([html], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const safeSchool = String(schoolDisplayName || 'School')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      const safeLevel = String(activeLevelOption?.value || 'Industrial')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+
+      link.href = url;
+      link.setAttribute('download', `${safeSchool}_${safeLevel}_${examType}_${pageLabel}_Broad_Sheet.xls`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } finally {
+      setTimeout(() => setIsExportingIndustrialBroadSheet(false), 300);
+    }
+  }, [
+    pdfPaperSize,
+    allocatedSubjects,
+    rankedCandidates,
+    marksData,
+    isAdvanced,
+    schoolDisplayName,
+    activeLevelTitle,
+    activeLevelOption,
+    examType
+  ]);
   const pillGroupClass =
     'inline-flex items-center gap-1 bg-slate-100 p-1 rounded-full border border-slate-200/90 shadow-inner';
   const getExecutiveToggleBtnClass = (isActive, activeTone = 'indigo') => {
@@ -2554,6 +2686,20 @@ export default function TechnicalMock({
             className="px-5 py-2.5 text-xs font-bold bg-indigo-950 hover:bg-indigo-900 text-amber-200 rounded-full shadow-sm transition-all duration-200 active:scale-[0.97] cursor-pointer"
           >
             📄 Download MINSEC PDF
+          </button>
+         <button
+            type="button"
+            onClick={() => setShowMinsecPreview(true)}
+            className="px-4 py-2.5 text-xs font-semibold bg-blue-700 hover:bg-blue-600 text-white rounded-full shadow-2xs transition cursor-pointer"
+          >
+            🔍 Preview Broad Sheet
+          </button>
+          <button
+            type="button"
+            onClick={handleOneClickDownloadPdf}
+            className="px-4 py-2.5 text-xs font-semibold bg-teal-700 hover:bg-teal-600 text-white rounded-full shadow-2xs transition cursor-pointer"
+          >
+            ⬇ One-Click PDF
           </button>
         </div>
       </div>
@@ -3137,6 +3283,7 @@ export default function TechnicalMock({
                   >
                     A3
                   </button>
+                 
                 </div>
                 <button
                   type="button"
@@ -3152,6 +3299,21 @@ export default function TechnicalMock({
                 >
                   ✕ Close
                 </button>
+                <button
+            type="button"
+            onClick={() => setShowMinsecPreview(true)}
+            className="px-4 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-full shadow-sm transition cursor-pointer"
+          >
+            🔍 Preview Broad Sheet
+          </button>
+<button
+            type="button"
+            onClick={() => setShowMinsecPreview(true)}
+            className="px-4 py-2 text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white rounded-full shadow-sm transition cursor-pointer"
+          >
+            🔍 Preview Broad Sheet
+          </button>
+         
               </div>
             </div>
 
@@ -3290,6 +3452,93 @@ export default function TechnicalMock({
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+      {showMinsecPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+          <div className="flex h-[92vh] w-full max-w-[96vw] flex-col overflow-hidden rounded-2xl border border-indigo-800 bg-slate-900 text-slate-100 shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-bold text-amber-200">
+                  {String(schoolDisplayName).toUpperCase()} — {activeLevelTitle} ({examType === 'PRE_MOCK' ? 'Pre-Mock' : 'Mock'}) Broad Sheet
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Session: {currentAcademicYear} | Sat: {totalSat} | Passed Specialty: {totalPassed} ({passPercentage}%)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleOneClickDownloadPdf}
+                  className="rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-500 cursor-pointer"
+                >
+                  ⬇️ One-Click Broad Sheet PDF ({pdfPaperSize.toUpperCase()})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMinsecPreview(false)}
+                  className="rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 cursor-pointer"
+                >
+                  ✕ Close Full Mode
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto p-4">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="bg-indigo-950 text-amber-200">
+                    <th className="border border-slate-700 px-2 py-2 text-center">#</th>
+                    <th className="border border-slate-700 px-2.5 py-2">Candidate Name</th>
+                    <th className="border border-slate-700 px-2 py-2 text-center">Specialty</th>
+                    <th className="border border-slate-700 px-2 py-2 text-center">Passed</th>
+                    {allocatedSubjects.map((subj) => (
+                      <th key={subj.id || subj.name} className="border border-slate-700 px-2 py-2 text-center">
+                        {subj.name}
+                      </th>
+                    ))}
+                    <th className="border border-slate-700 px-2 py-2 text-center">Verdict</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rankedCandidates.map((stu, idx) => (
+                    <tr key={stu.id || idx} className="odd:bg-slate-900 even:bg-slate-800/50">
+                      <td className="border border-slate-700 px-2 py-1.5 text-center font-semibold">{idx + 1}</td>
+                      <td className="border border-slate-700 px-2.5 py-1.5 font-semibold text-white">{stu.name}</td>
+                      <td className="border border-slate-700 px-2 py-1.5 text-center">{stu.minsecSpecialtyCode || stu.studentTrade}</td>
+                      <td className={`border border-slate-700 px-2 py-1.5 text-center font-bold ${stu.isPassed ? 'text-blue-400' : 'text-red-400'}`}>
+                        {stu.numPassed}
+                      </td>
+                      {allocatedSubjects.map((subj) => {
+                        const rec = marksData[`${stu.id}_${subj.name}`];
+                        if (!rec || rec.mark_100 === '' || rec.mark_100 === undefined || rec.mark_100 === null) {
+                          return (
+                            <td key={subj.id || subj.name} className="border border-slate-700 px-2 py-1.5 text-center text-slate-500">
+                              -
+                            </td>
+                          );
+                        }
+                        const numMark = Number(rec.mark_100);
+                        const grade = resolveIndustrialGrade(numMark, isAdvanced);
+                        const passedSub = checkIndustrialPassing(grade, isAdvanced);
+                        return (
+                          <td
+                            key={subj.id || subj.name}
+                            className={`border border-slate-700 px-2 py-1.5 text-center font-semibold ${passedSub ? 'text-blue-400' : 'text-red-400'}`}
+                          >
+                            {numMark} ({grade})
+                          </td>
+                        );
+                      })}
+                      <td className={`border border-slate-700 px-2 py-1.5 text-center font-bold ${stu.isPassed ? 'text-blue-400' : 'text-red-400'}`}>
+                        {stu.isPassed ? 'PASSED' : stu.numPassed > 0 ? `SUBJ (${stu.numPassed})` : 'FAILED'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
