@@ -140,6 +140,8 @@ export default function GeneralMock({
   const [highlightedIds, setHighlightedIds] = useState([]);
   const [viewMode, setViewMode] = useState('compiled'); // 'compiled' or 'grid'
   const [showMinsecPreview, setShowMinsecPreview] = useState(false);
+  const [showMockBroadSheetPreview, setShowMockBroadSheetPreview] = useState(false);
+  const [isExportingMockBroadSheet, setIsExportingMockBroadSheet] = useState(false);
 
   const [dbStudents, setDbStudents] = useState([]);
   const [coeffRows, setCoeffRows] = useState([]);
@@ -266,15 +268,35 @@ export default function GeneralMock({
     };
   }, [requestedSchoolIds, userId]);
 
-  const schoolDisplayName = useMemo(() => {
-    return (
-      tenantDetails?.name ||
-      schoolDetails?.name ||
-      schoolDetails?.school_name ||
-      (typeof window !== 'undefined' && window.localStorage.getItem('school_name')) ||
-      'School Examination Board'
-    );
+ const activeSchoolName = useMemo(() => {
+    const fromTenant = String(tenantDetails?.name || '').trim();
+    if (fromTenant) return fromTenant;
+
+    const fromProp = String(
+      schoolDetails?.name || schoolDetails?.school_name || ''
+    ).trim();
+    if (fromProp) return fromProp;
+
+    return '';
   }, [tenantDetails, schoolDetails]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (activeSchoolName) {
+      window.localStorage.setItem('school_name', activeSchoolName);
+    } else if (effectiveSchoolId) {
+      window.localStorage.removeItem('school_name');
+    }
+  }, [activeSchoolName, effectiveSchoolId]);
+
+  const schoolDisplayName = useMemo(() => {
+    if (activeSchoolName) return activeSchoolName;
+    if (typeof window !== 'undefined') {
+      const cached = String(window.localStorage.getItem('school_name') || '').trim();
+      if (cached) return cached;
+    }
+    return 'School Examination Board';
+  }, [activeSchoolName]);
 
   const targetClasses = useMemo(() => {
     return examLevel === 'O_LEVEL'
@@ -1400,7 +1422,344 @@ export default function GeneralMock({
     }
     return `${base} bg-emerald-600/90 text-white shadow-sm shadow-emerald-950/50`;
   };
+const buildGeneralMockBroadSheetPdf = useCallback(async () => {
+    const { default: jsPDF } = await import('jspdf');
+    const { default: autoTable } = await import('jspdf-autotable');
 
+    const isALevel = examLevel === 'A_LEVEL';
+    const examLabel = examType === 'PRE_MOCK' ? 'PRE-MOCK' : 'MOCK';
+    const levelLabel = isALevel
+      ? 'GCE ADVANCED LEVEL (UPPER SIXTH)'
+      : 'GCE ORDINARY LEVEL (FORM 5)';
+
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4'
+    });
+
+    const cleanSchool = String(schoolDisplayName || 'SCHOOL EXAMINATION BOARD').toUpperCase();
+    const classScopeLabel =
+      selectedClassFilter !== 'ALL'
+        ? selectedClassFilter
+        : isALevel
+        ? 'ALL UPPER SIXTH (U6A + U6S)'
+        : 'ALL FORM 5 (F5A + F5B)';
+
+    doc.setFontSize(10.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(6, 78, 59);
+    doc.text(
+      `${cleanSchool} — GENERAL EDUCATION ${examLabel} BROAD SHEET (A4)`,
+      10,
+      9
+    );
+
+    doc.setFontSize(7.3);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(51, 65, 85);
+    doc.text(
+      `Level: ${levelLabel}  |  Class: ${classScopeLabel}  |  Year: ${currentAcademicYear}  |  Pass (${isALevel ? 'A–E' : 'A–C'}) = Blue  |  Fail = Red`,
+      10,
+      13.5
+    );
+
+    const subjectNames = allocatedSubjects.map((s) => s.name);
+
+    const headRow = [
+      '#',
+      'Candidate Name',
+      'Class',
+      'Passed\nPapers',
+      ...subjectNames.map((sName) =>
+        String(sName)
+          .split(/\s+/)
+          .map((w) => (w.length > 9 ? `${w.slice(0, 8)}.` : w))
+          .join('\n')
+      ),
+      'Avg\n(/100)',
+      'Rank',
+      'Stat'
+    ];
+
+    const subTotals = {};
+    subjectNames.forEach((s) => {
+      subTotals[s] = { sum: 0, count: 0, passed: 0 };
+    });
+
+    let overallAvgSum = 0;
+    let overallAvgCount = 0;
+
+    const bodyRows = rankedCandidates.map((stu, idx) => {
+      let stuSum = 0;
+      let stuCount = 0;
+
+      const subCells = subjectNames.map((sName) => {
+        const rec = marksData[`${stu.id}_${sName}`];
+        if (!rec || rec.mark_100 === '' || rec.mark_100 === undefined || rec.mark_100 === null) {
+          return '-';
+        }
+        const numMark = Number(rec.mark_100);
+        if (Number.isNaN(numMark)) return '-';
+
+        const grade = resolveGrade(numMark, isALevel);
+        stuSum += numMark;
+        stuCount += 1;
+
+        subTotals[sName].sum += numMark;
+        subTotals[sName].count += 1;
+        if (checkIsPassing(grade, isALevel)) {
+          subTotals[sName].passed += 1;
+        }
+
+        return `${numMark} (${grade})`;
+      });
+
+      const stuAvg = stuCount > 0 ? stuSum / stuCount : null;
+      if (stuAvg !== null) {
+        overallAvgSum += stuAvg;
+        overallAvgCount += 1;
+      }
+
+      stu._broadAvg = stuAvg;
+      stu._broadRank = idx + 1;
+
+      return [
+        idx + 1,
+        stu.name || '',
+        `${stu.studentClass}${stu.studentSeries ? ` (${stu.studentSeries})` : ''}`,
+        stu.numPassed,
+        ...subCells,
+        stuAvg !== null ? stuAvg.toFixed(1) : '-',
+        idx + 1,
+        stu.isPassed ? 'P' : 'F'
+      ];
+    });
+
+    const avgFooter = [
+      { content: 'Subj Avg (/100)', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold' } }
+    ];
+    const passFooter = [
+      { content: '% Pass (GCE)', colSpan: 4, styles: { halign: 'right', fontStyle: 'bold' } }
+    ];
+
+    subjectNames.forEach((sName) => {
+      const st = subTotals[sName];
+      const mean = st && st.count > 0 ? (st.sum / st.count).toFixed(1) : '-';
+      const pct = st && st.count > 0 ? `${Math.round((st.passed / st.count) * 100)}%` : '-';
+
+      avgFooter.push({
+        content: mean,
+        styles: { halign: 'center', fontStyle: 'bold' }
+      });
+      passFooter.push({
+        content: pct,
+        styles: {
+          halign: 'center',
+          fontStyle: 'bold',
+          textColor: st && st.count > 0 && st.passed / st.count >= 0.5 ? [29, 78, 216] : [220, 38, 38]
+        }
+      });
+    });
+
+    avgFooter.push(
+      { content: '-', styles: { halign: 'center' } },
+      { content: '-', styles: { halign: 'center' } },
+      { content: '-', styles: { halign: 'center' } }
+    );
+    passFooter.push(
+      { content: '-', styles: { halign: 'center' } },
+      { content: '-', styles: { halign: 'center' } },
+      { content: '-', styles: { halign: 'center' } }
+    );
+
+    const colCount = headRow.length;
+    const fixedWidth = 5 + 31 + 17 + 11 + 10 + 8 + 7;
+    const availableSubWidth = Math.max(30, 277 - fixedWidth);
+    const subColWidth =
+      subjectNames.length > 0 ? Math.max(6.5, availableSubWidth / subjectNames.length) : 12;
+
+    const columnStyles = {
+      0: { cellWidth: 5, halign: 'center' },
+      1: { cellWidth: 31, halign: 'left' },
+      2: { cellWidth: 17, halign: 'center' },
+      3: { cellWidth: 11, halign: 'center', fontStyle: 'bold' }
+    };
+
+    for (let i = 4; i < colCount - 3; i++) {
+      columnStyles[i] = { cellWidth: subColWidth, halign: 'center' };
+    }
+
+    columnStyles[colCount - 3] = { cellWidth: 10, halign: 'center', fontStyle: 'bold' };
+    columnStyles[colCount - 2] = { cellWidth: 8, halign: 'center', fontStyle: 'bold' };
+    columnStyles[colCount - 1] = { cellWidth: 7, halign: 'center', fontStyle: 'bold' };
+
+    autoTable(doc, {
+      startY: 16,
+      margin: { left: 10, right: 10, bottom: 8 },
+      head: [headRow],
+      body: bodyRows,
+      foot: [avgFooter, passFooter],
+      theme: 'grid',
+      columnStyles,
+      styles: {
+        fontSize: 5.5,
+        cellPadding: 0.5,
+        overflow: 'linebreak',
+        lineColor: [148, 163, 184],
+        lineWidth: 0.12
+      },
+      headStyles: {
+        fillColor: [6, 78, 59],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'center'
+      },
+      footStyles: {
+        fillColor: [241, 245, 249],
+        textColor: [15, 23, 42],
+        fontSize: 5.5
+      },
+      didParseCell: (data) => {
+        if (data.section === 'body') {
+          const stu = rankedCandidates[data.row.index];
+
+          if (data.column.index === 3) {
+            data.cell.styles.textColor = stu?.isPassed ? [29, 78, 216] : [220, 38, 38];
+          }
+
+          if (data.column.index >= 4 && data.column.index < colCount - 3) {
+            const sName = subjectNames[data.column.index - 4];
+            const rec = marksData[`${stu?.id}_${sName}`];
+            if (rec && rec.mark_100 !== '' && rec.mark_100 !== undefined && rec.mark_100 !== null) {
+              const grade = resolveGrade(Number(rec.mark_100), isALevel);
+              const passedSub = checkIsPassing(grade, isALevel);
+              data.cell.styles.textColor = passedSub ? [29, 78, 216] : [220, 38, 38];
+              data.cell.styles.fontStyle = 'bold';
+            }
+          }
+
+          if (data.column.index === colCount - 1) {
+            if (data.cell.raw === 'P') {
+              data.cell.styles.textColor = [29, 78, 216];
+              data.cell.styles.fontStyle = 'bold';
+            } else if (data.cell.raw === 'F') {
+              data.cell.styles.textColor = [220, 38, 38];
+              data.cell.styles.fontStyle = 'bold';
+            }
+          }
+        }
+      }
+    });
+
+    const limit = rankedCandidates.length < 10 ? 2 : 5;
+    const bestGroup = rankedCandidates.slice(0, limit);
+    const lastGroup =
+      rankedCandidates.length > 0 ? [...rankedCandidates].slice(-limit).reverse() : [];
+    const classMeanStr =
+      overallAvgCount > 0 ? (overallAvgSum / overallAvgCount).toFixed(1) : '-';
+
+    const summaryBody = [];
+    for (let i = 0; i < limit; i++) {
+      const top = bestGroup[i];
+      const low = lastGroup[i];
+      summaryBody.push([
+        top ? `#${top._broadRank}` : '-',
+        top ? top.name : '-',
+        top ? `${top.numPassed}` : '-',
+        top && top._broadAvg !== null ? top._broadAvg.toFixed(1) : '-',
+        low ? `#${low._broadRank}` : '-',
+        low ? low.name : '-',
+        low ? `${low.numPassed}` : '-',
+        low && low._broadAvg !== null ? low._broadAvg.toFixed(1) : '-'
+      ]);
+    }
+
+    const nextY = (doc.lastAutoTable?.finalY || 140) + 5;
+    if (nextY > 168) doc.addPage('a4', 'landscape');
+    const summaryStartY = nextY > 168 ? 14 : nextY;
+
+    doc.setFontSize(7.8);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      `Total Sat: ${totalSat}  |  Total Passed: ${totalPassed} (${passPercentage}%)  |  Class Mean: ${classMeanStr}/100  |  Best ${limit} & Last ${limit}`,
+      10,
+      summaryStartY - 1.5
+    );
+
+    autoTable(doc, {
+      startY: summaryStartY,
+      margin: { left: 10, right: 10 },
+      head: [
+        [
+          {
+            content: `BEST ${limit} CANDIDATES`,
+            colSpan: 4,
+            styles: { halign: 'center', fillColor: [29, 78, 216] }
+          },
+          {
+            content: `LAST ${limit} CANDIDATES (REMEDIAL)`,
+            colSpan: 4,
+            styles: { halign: 'center', fillColor: [220, 38, 38] }
+          }
+        ],
+        ['Rank', 'Candidate Name', 'Passed', 'Avg', 'Rank', 'Candidate Name', 'Passed', 'Avg']
+      ],
+      body: summaryBody,
+      theme: 'grid',
+      styles: { fontSize: 6.8, cellPadding: 1.1 },
+      headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], halign: 'center' },
+      didParseCell: (data) => {
+        if (data.section === 'body') {
+          if (data.column.index <= 3) {
+            data.cell.styles.textColor = [29, 78, 216];
+            data.cell.styles.fontStyle = 'bold';
+          } else {
+            data.cell.styles.textColor = [220, 38, 38];
+            data.cell.styles.fontStyle = 'bold';
+          }
+        }
+      }
+    });
+
+    const levelSlug = isALevel ? 'A_Level' : 'O_Level';
+    const classSlug =
+      selectedClassFilter === 'ALL'
+        ? 'All_Classes'
+        : selectedClassFilter.replace(/[^a-zA-Z0-9]/g, '_');
+    const fileName = `General_${levelSlug}_${classSlug}_${examLabel}_BroadSheet_A4.pdf`;
+    return { doc, fileName };
+  }, [
+    examLevel,
+    examType,
+    schoolDisplayName,
+    selectedClassFilter,
+    currentAcademicYear,
+    allocatedSubjects,
+    rankedCandidates,
+    marksData,
+    totalSat,
+    totalPassed,
+    passPercentage
+  ]);
+
+  const handleDownloadGeneralMockBroadSheetPdf = useCallback(async () => {
+    if (!rankedCandidates || rankedCandidates.length === 0) {
+      alert('No candidate mock results available to generate the Broad Sheet PDF.');
+      return;
+    }
+    setIsExportingMockBroadSheet(true);
+    try {
+      const { doc, fileName } = await buildGeneralMockBroadSheetPdf();
+      doc.save(fileName);
+    } catch (err) {
+      console.error('General Mock Broad Sheet PDF export failed:', err);
+      alert(`Could not generate Broad Sheet PDF: ${err.message}`);
+    } finally {
+      setIsExportingMockBroadSheet(false);
+    }
+  }, [rankedCandidates, buildGeneralMockBroadSheetPdf]);
   return (
     <div className="p-6 bg-slate-900 text-white rounded-2xl shadow-2xl">
       {/* Header */}
@@ -1505,6 +1864,21 @@ export default function GeneralMock({
           >
             📄 Download MINSEC Broad Sheet PDF
           </button>
+          <button
+  type="button"
+  onClick={() => setShowMockBroadSheetPreview(true)}
+  className="px-4 py-2 text-xs font-semibold bg-blue-600/90 hover:bg-blue-500 text-white rounded-xl shadow-sm transition-all duration-200 active:scale-[0.97] cursor-pointer"
+>
+  🔍 Preview Mock Broad Sheet
+</button>
+<button
+  type="button"
+  disabled={isExportingMockBroadSheet}
+  onClick={handleDownloadGeneralMockBroadSheetPdf}
+  className="px-4 py-2 text-xs font-semibold bg-teal-600/90 hover:bg-teal-500 disabled:opacity-60 text-white rounded-xl shadow-sm transition-all duration-200 active:scale-[0.97] cursor-pointer"
+>
+  {isExportingMockBroadSheet ? '⏳ Generating PDF...' : '⬇️ One-Click Broad Sheet PDF'}
+</button>
         </div>
       </div>
 

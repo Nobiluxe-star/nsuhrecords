@@ -510,6 +510,8 @@ export default function CommercialMock({
   const [viewMode, setViewMode] = useState('compiled'); // 'compiled' or 'grid'
   const [pdfPaperSize, setPdfPaperSize] = useState('a4'); // 'a4' | 'a3'
   const [showMinsecPreview, setShowMinsecPreview] = useState(false);
+  const [showCommercialBroadSheetPreview, setShowCommercialBroadSheetPreview] = useState(false);
+  const [isExportingCommercialBroadSheet, setIsExportingCommercialBroadSheet] = useState(false);
 
   const [dbStudents, setDbStudents] = useState([]);
   const [coeffRows, setCoeffRows] = useState([]);
@@ -654,16 +656,52 @@ export default function CommercialMock({
     };
   }, [requestedSchoolIds, userId]);
 
-  const schoolDisplayName = useMemo(() => {
-    return (
-      tenantDetails?.name ||
-      schoolDetails?.name ||
-      schoolDetails?.school_name ||
-      (typeof window !== 'undefined' && window.localStorage.getItem('school_name')) ||
-      'Technical Examination Board'
-    );
+  const [idbSchoolName, setIdbSchoolName] = useState('');
+
+  useEffect(() => {
+    if (!effectiveSchoolId) return;
+    let active = true;
+    const schoolNameKey = `cl_techcom_v4_school_name_${effectiveSchoolId}`;
+
+    (async () => {
+      const cachedName = await idbGet(schoolNameKey);
+      if (!active) return;
+      if (typeof cachedName === 'string' && cachedName.trim()) {
+        setIdbSchoolName(cachedName.trim());
+      } else {
+        setIdbSchoolName('');
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [effectiveSchoolId]);
+
+  const resolvedSupabaseSchoolName = useMemo(() => {
+    const fromTenant = String(tenantDetails?.name || '').trim();
+    if (fromTenant) return fromTenant;
+
+    const fromProp = String(
+      schoolDetails?.name || schoolDetails?.school_name || ''
+    ).trim();
+    if (fromProp) return fromProp;
+
+    return '';
   }, [tenantDetails, schoolDetails]);
 
+  useEffect(() => {
+    if (!effectiveSchoolId || !resolvedSupabaseSchoolName) return;
+    const schoolNameKey = `cl_techcom_v4_school_name_${effectiveSchoolId}`;
+    setIdbSchoolName(resolvedSupabaseSchoolName);
+    idbSet(schoolNameKey, resolvedSupabaseSchoolName);
+  }, [effectiveSchoolId, resolvedSupabaseSchoolName]);
+
+  const schoolDisplayName = useMemo(() => {
+    if (resolvedSupabaseSchoolName) return resolvedSupabaseSchoolName;
+    if (idbSchoolName) return idbSchoolName;
+    return 'Technical Examination Board';
+  }, [resolvedSupabaseSchoolName, idbSchoolName]);
   // Build class level options strictly from TECHNICAL_COMMERCIAL_CATALOG (NEVER Industrial or Grammar)
   const levelOptions = useMemo(() => {
     const catalog = Array.isArray(TECHNICAL_COMMERCIAL_CATALOG)
@@ -2326,7 +2364,262 @@ export default function CommercialMock({
     }
     return `${base} bg-emerald-900 text-white shadow-sm`;
   };
+const handleOneClickCommercialBroadSheetPdf = useCallback(() => {
+  if (!rankedCandidates || rankedCandidates.length === 0) {
+    alert('No commercial candidate results available to generate the Broad Sheet PDF.');
+    return;
+  }
 
+  setIsExportingCommercialBroadSheet(true);
+  try {
+    const doc = new jsPDF({
+      orientation: 'landscape',
+      unit: 'mm',
+      format: 'a4'
+    });
+
+    const examLabel = examType === 'PRE_MOCK' ? 'PRE-MOCK' : 'MOCK';
+    const cleanSchool = String(schoolDisplayName || 'TECHNICAL EXAMINATION BOARD').toUpperCase();
+
+    doc.setFontSize(10.5);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(6, 78, 59);
+    doc.text(
+      `${cleanSchool} — TECHNICAL COMMERCIAL ${examLabel} BROAD SHEET`,
+      10,
+      9
+    );
+
+    doc.setFontSize(7.3);
+    doc.setFont('helvetica', 'normal');
+    doc.setTextColor(51, 65, 85);
+    doc.text(
+      `Level: ${activeLevelTitle}  |  Specialty: ${selectedTrade}  |  Year: ${currentAcademicYear}  |  Pass (${isAdvanced ? 'A–E' : 'A–C'}) = Blue  |  Fail = Red`,
+      10,
+      13.5
+    );
+
+    const subjectNames = allocatedSubjects.map((s) => s.name);
+    const headRow = [
+      '#',
+      'Candidate Name',
+      'Specialty',
+      'Passed\nPapers',
+      ...subjectNames.map((sName) =>
+        String(sName)
+          .split(/\s+/)
+          .map((w) => (w.length > 9 ? `${w.slice(0, 8)}.` : w))
+          .join('\n')
+      ),
+      'Avg\n(/100)',
+      'Rank',
+      'Stat'
+    ];
+
+    let overallAvgSum = 0;
+    let overallAvgCount = 0;
+
+    const bodyRows = rankedCandidates.map((stu, idx) => {
+      let stuSum = 0;
+      let stuCount = 0;
+
+      const subCells = subjectNames.map((sName) => {
+        const rec = marksData[`${stu.id}_${sName}`];
+        if (!rec || rec.mark_100 === '' || rec.mark_100 === undefined || rec.mark_100 === null) {
+          return '-';
+        }
+        const numMark = Number(rec.mark_100);
+        if (Number.isNaN(numMark)) return '-';
+        const grade = resolveCommercialGrade(numMark, isAdvanced);
+        stuSum += numMark;
+        stuCount += 1;
+        return `${numMark} (${grade})`;
+      });
+
+      const stuAvg = stuCount > 0 ? stuSum / stuCount : null;
+      if (stuAvg !== null) {
+        overallAvgSum += stuAvg;
+        overallAvgCount += 1;
+      }
+      stu._comBroadAvg = stuAvg;
+      stu._comBroadRank = idx + 1;
+
+      return [
+        idx + 1,
+        stu.name || '',
+        stu.minsecSpecialtyCode || stu.studentTrade || '',
+        stu.numPassed,
+        ...subCells,
+        stuAvg !== null ? stuAvg.toFixed(1) : '-',
+        idx + 1,
+        stu.isPassed ? 'P' : 'F'
+      ];
+    });
+
+    const colCount = headRow.length;
+    const fixedWidth = 5 + 31 + 17 + 11 + 10 + 8 + 7;
+    const availableSubWidth = Math.max(30, 277 - fixedWidth);
+    const subColWidth =
+      subjectNames.length > 0 ? Math.max(6.5, availableSubWidth / subjectNames.length) : 12;
+
+    const columnStyles = {
+      0: { cellWidth: 5, halign: 'center' },
+      1: { cellWidth: 31, halign: 'left' },
+      2: { cellWidth: 17, halign: 'center' },
+      3: { cellWidth: 11, halign: 'center', fontStyle: 'bold' }
+    };
+
+    for (let i = 4; i < colCount - 3; i++) {
+      columnStyles[i] = { cellWidth: subColWidth, halign: 'center' };
+    }
+
+    columnStyles[colCount - 3] = { cellWidth: 10, halign: 'center', fontStyle: 'bold' };
+    columnStyles[colCount - 2] = { cellWidth: 8, halign: 'center', fontStyle: 'bold' };
+    columnStyles[colCount - 1] = { cellWidth: 7, halign: 'center', fontStyle: 'bold' };
+
+    autoTable(doc, {
+      startY: 16,
+      margin: { left: 10, right: 10, bottom: 8 },
+      head: [headRow],
+      body: bodyRows,
+      theme: 'grid',
+      columnStyles,
+      styles: {
+        fontSize: 5.5,
+        cellPadding: 0.5,
+        overflow: 'linebreak',
+        lineColor: [148, 163, 184],
+        lineWidth: 0.12
+      },
+      headStyles: {
+        fillColor: [6, 78, 59],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        halign: 'center'
+      },
+      didParseCell: (data) => {
+        if (data.section === 'body') {
+          const stu = rankedCandidates[data.row.index];
+          if (data.column.index === 3) {
+            data.cell.styles.textColor = stu?.isPassed ? [29, 78, 216] : [220, 38, 38];
+          }
+          if (data.column.index >= 4 && data.column.index < colCount - 3) {
+            const sName = subjectNames[data.column.index - 4];
+            const rec = marksData[`${stu?.id}_${sName}`];
+            if (rec && rec.mark_100 !== '' && rec.mark_100 !== undefined && rec.mark_100 !== null) {
+              const grade = resolveCommercialGrade(Number(rec.mark_100), isAdvanced);
+              const passedSub = checkCommercialPassing(grade, isAdvanced);
+              data.cell.styles.textColor = passedSub ? [29, 78, 216] : [220, 38, 38];
+              data.cell.styles.fontStyle = 'bold';
+            }
+          }
+          if (data.column.index === colCount - 1) {
+            if (data.cell.raw === 'P') {
+              data.cell.styles.textColor = [29, 78, 216];
+              data.cell.styles.fontStyle = 'bold';
+            } else if (data.cell.raw === 'F') {
+              data.cell.styles.textColor = [220, 38, 38];
+              data.cell.styles.fontStyle = 'bold';
+            }
+          }
+        }
+      }
+    });
+
+    const limit = rankedCandidates.length < 10 ? 2 : 5;
+    const bestGroup = rankedCandidates.slice(0, limit);
+    const lastGroup =
+      rankedCandidates.length > 0 ? [...rankedCandidates].slice(-limit).reverse() : [];
+    const classMeanStr =
+      overallAvgCount > 0 ? (overallAvgSum / overallAvgCount).toFixed(1) : '-';
+
+    const summaryBody = [];
+    for (let i = 0; i < limit; i++) {
+      const top = bestGroup[i];
+      const low = lastGroup[i];
+      summaryBody.push([
+        top ? `#${top._comBroadRank}` : '-',
+        top ? top.name : '-',
+        top ? `${top.numPassed}` : '-',
+        top && top._comBroadAvg !== null ? top._comBroadAvg.toFixed(1) : '-',
+        low ? `#${low._comBroadRank}` : '-',
+        low ? low.name : '-',
+        low ? `${low.numPassed}` : '-',
+        low && low._comBroadAvg !== null ? low._comBroadAvg.toFixed(1) : '-'
+      ]);
+    }
+
+    const nextY = (doc.lastAutoTable?.finalY || 140) + 5;
+    if (nextY > 168) doc.addPage('a4', 'landscape');
+    const summaryStartY = nextY > 168 ? 14 : nextY;
+
+    doc.setFontSize(7.8);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(15, 23, 42);
+    doc.text(
+      `Total Sat: ${totalSat}  |  Passed Specialty: ${totalPassed} (${passPercentage}%)  |  Mean: ${classMeanStr}/100  |  Best ${limit} & Last ${limit}`,
+      10,
+      summaryStartY - 1.5
+    );
+
+    autoTable(doc, {
+      startY: summaryStartY,
+      margin: { left: 10, right: 10 },
+      head: [
+        [
+          {
+            content: `BEST ${limit} CANDIDATES`,
+            colSpan: 4,
+            styles: { halign: 'center', fillColor: [29, 78, 216] }
+          },
+          {
+            content: `LAST ${limit} CANDIDATES (REMEDIAL)`,
+            colSpan: 4,
+            styles: { halign: 'center', fillColor: [220, 38, 38] }
+          }
+        ],
+        ['Rank', 'Candidate Name', 'Passed', 'Avg', 'Rank', 'Candidate Name', 'Passed', 'Avg']
+      ],
+      body: summaryBody,
+      theme: 'grid',
+      styles: { fontSize: 6.8, cellPadding: 1.1 },
+      headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255], halign: 'center' },
+      didParseCell: (data) => {
+        if (data.section === 'body') {
+          if (data.column.index <= 3) {
+            data.cell.styles.textColor = [29, 78, 216];
+            data.cell.styles.fontStyle = 'bold';
+          } else {
+            data.cell.styles.textColor = [220, 38, 38];
+            data.cell.styles.fontStyle = 'bold';
+          }
+        }
+      }
+    });
+
+    const tradeSlug =
+      selectedTrade === 'ALL' ? 'All_Specialties' : selectedTrade.replace(/[^a-zA-Z0-9]/g, '_');
+    doc.save(`Commercial_${tradeSlug}_${examLabel}_BroadSheet.pdf`);
+  } catch (err) {
+    console.error('Commercial Broad Sheet PDF error:', err);
+    alert(`Could not generate Commercial Broad Sheet PDF: ${err.message}`);
+  } finally {
+    setIsExportingCommercialBroadSheet(false);
+  }
+}, [
+  rankedCandidates,
+  examType,
+  schoolDisplayName,
+  activeLevelTitle,
+  selectedTrade,
+  currentAcademicYear,
+  isAdvanced,
+  allocatedSubjects,
+  marksData,
+  totalSat,
+  totalPassed,
+  passPercentage
+]);
   return (
     <div className="p-6 bg-[#faf8f5] text-stone-900 rounded-2xl shadow-xl border-2 border-emerald-900/15">
       {/* Executive Header */}
@@ -2474,6 +2767,21 @@ export default function CommercialMock({
           >
             📄 Download MINSEC PDF
           </button>
+          <button
+    type="button"
+    onClick={() => setShowCommercialBroadSheetPreview(true)}
+    className="px-4 py-2.5 text-xs font-semibold bg-blue-700 hover:bg-blue-600 text-white rounded-full shadow-2xs transition-all duration-200 active:scale-[0.97] cursor-pointer"
+  >
+    🔍 Preview Broad Sheet
+  </button>
+  <button
+    type="button"
+    disabled={isExportingCommercialBroadSheet}
+    onClick={handleOneClickCommercialBroadSheetPdf}
+    className="px-4 py-2.5 text-xs font-bold bg-teal-700 hover:bg-teal-600 disabled:opacity-60 text-white rounded-full shadow-2xs transition-all duration-200 active:scale-[0.97] cursor-pointer"
+  >
+    {isExportingCommercialBroadSheet ? '⏳ Generating...' : '⬇️ One-Click PDF'}
+  </button>
         </div>
       </div>
 
@@ -3212,6 +3520,94 @@ export default function CommercialMock({
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+      {showCommercialBroadSheetPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  {String(schoolDisplayName || 'Technical Examination Board').toUpperCase()} — Technical Commercial {examType === 'PRE_MOCK' ? 'Pre-Mock' : 'Mock'} Broad Sheet Preview
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Level: {activeLevelTitle} | Specialty: {selectedTrade} | Session: {currentAcademicYear} | Pass ({isAdvanced ? 'A–E' : 'A–C'}) = Blue | Fail = Red
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isExportingCommercialBroadSheet}
+                  onClick={handleOneClickCommercialBroadSheetPdf}
+                  className="rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-500 disabled:opacity-60 cursor-pointer"
+                >
+                  {isExportingCommercialBroadSheet ? '⏳ Generating...' : '⬇️ Download Broad Sheet PDF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCommercialBroadSheetPreview(false)}
+                  className="rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 cursor-pointer"
+                >
+                  ✕ Close
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-auto p-4">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="bg-emerald-950 text-amber-200">
+                    <th className="border border-slate-700 px-2 py-2 text-center">#</th>
+                    <th className="border border-slate-700 px-2.5 py-2">Candidate Name</th>
+                    <th className="border border-slate-700 px-2 py-2 text-center">Specialty</th>
+                    <th className="border border-slate-700 px-2 py-2 text-center">Passed Papers</th>
+                    {allocatedSubjects.map((subj) => (
+                      <th key={subj.id || subj.name} className="border border-slate-700 px-2 py-2 text-center">
+                        {subj.name}
+                      </th>
+                    ))}
+                    <th className="border border-slate-700 px-2 py-2 text-center">Stat</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rankedCandidates.map((stu, idx) => (
+                    <tr key={stu.id || idx} className="odd:bg-slate-900 even:bg-slate-800/50">
+                      <td className="border border-slate-700 px-2 py-1.5 text-center font-semibold">{idx + 1}</td>
+                      <td className="border border-slate-700 px-2.5 py-1.5 font-semibold text-white">{stu.name}</td>
+                      <td className="border border-slate-700 px-2 py-1.5 text-center">{stu.minsecSpecialtyCode || stu.studentTrade}</td>
+                      <td className={`border border-slate-700 px-2 py-1.5 text-center font-bold ${stu.isPassed ? 'text-blue-400' : 'text-red-400'}`}>
+                        {stu.numPassed}
+                      </td>
+                      {allocatedSubjects.map((subj) => {
+                        const rec = marksData[`${stu.id}_${subj.name}`];
+                        if (!rec || rec.mark_100 === '' || rec.mark_100 === undefined || rec.mark_100 === null) {
+                          return (
+                            <td key={subj.id || subj.name} className="border border-slate-700 px-2 py-1.5 text-center text-slate-500">
+                              -
+                            </td>
+                          );
+                        }
+                        const numMark = Number(rec.mark_100);
+                        const grade = resolveCommercialGrade(numMark, isAdvanced);
+                        const passedSub = checkCommercialPassing(grade, isAdvanced);
+                        return (
+                          <td
+                            key={subj.id || subj.name}
+                            className={`border border-slate-700 px-2 py-1.5 text-center font-semibold ${passedSub ? 'text-blue-400' : 'text-red-400'}`}
+                          >
+                            {numMark} ({grade})
+                          </td>
+                        );
+                      })}
+                      <td className={`border border-slate-700 px-2 py-1.5 text-center font-bold ${stu.isPassed ? 'text-blue-400' : 'text-red-400'}`}>
+                        {stu.isPassed ? 'P' : 'F'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

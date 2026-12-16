@@ -170,17 +170,29 @@ export default function GeneralMarkSheet({
       const { data: coefData, error: coefErr } = await coefQuery;
       if (coefErr) throw coefErr;
 
-      let fetchedSubjects = [];
-      if (coefData && coefData.length > 0 && coefData[0].subject_coefficients) {
-        const rawSubs = coefData[0].subject_coefficients;
-        fetchedSubjects = typeof rawSubs === 'string' ? JSON.parse(rawSubs) : rawSubs;
-      }
+     const mergedMap = new Map();
+      (coefData || []).forEach((row) => {
+        if (!row?.subject_coefficients) return;
+        const rawSubs =
+          typeof row.subject_coefficients === 'string'
+            ? JSON.parse(row.subject_coefficients)
+            : row.subject_coefficients;
 
-      const mappedSubjects = fetchedSubjects.map((s, idx) => ({
-        id: s.id || `sub_${idx}`,
-        subject_name: s.name || s.subject_name || s.subject_code || '',
-        coefficient: parseFloat(s.coefficient || s.coef || 1)
-      }));
+        (Array.isArray(rawSubs) ? rawSubs : []).forEach((s) => {
+          const name = (s.name || s.subject_name || s.subject_code || '').trim();
+          if (!name) return;
+          const key = name.toLowerCase();
+          if (!mergedMap.has(key)) {
+            mergedMap.set(key, {
+              id: s.id || `sub_${mergedMap.size}`,
+              subject_name: name,
+              coefficient: parseFloat(s.coefficient || s.coef || 1)
+            });
+          }
+        });
+      });
+
+      const mappedSubjects = Array.from(mergedMap.values());
 
       setSubjectsList(mappedSubjects);
       safeSetStorage(`${STORAGE_KEY_PREFIX}subjects_${currentClassLevel}_${currentSeries}`, JSON.stringify(mappedSubjects));
